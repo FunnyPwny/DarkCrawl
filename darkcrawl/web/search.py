@@ -84,7 +84,10 @@ def fts_query(text: str) -> str:
 def build(db_path, out_path) -> dict:
     """Build the index into ``out_path`` (overwritten). Returns counts."""
     started = time.time()
-    src = sqlite3.connect(Path(db_path).resolve().as_uri() + "?mode=ro", uri=True)
+    # autocommit: avoid pinning the crawl DB WAL for the whole rebuild (a 24/7
+    # crawler needs checkpoints to be able to progress).
+    src = sqlite3.connect(Path(db_path).resolve().as_uri() + "?mode=ro", uri=True,
+                          isolation_level=None)
     src.execute("PRAGMA busy_timeout=5000")
     tmp = Path(str(out_path) + ".tmp")
     tmp.unlink(missing_ok=True)
@@ -113,15 +116,22 @@ def build(db_path, out_path) -> dict:
         idents = defaultdict(list)
         for site, value in optional("SELECT site_id, value FROM identifiers"):
             idents[site].append(value)
+        anchor_rows = src.execute(
+            "SELECT DISTINCT dst_site_id, anchor FROM links WHERE anchor IS NOT NULL "
+            "AND anchor != '' AND src_site_id != dst_site_id").fetchall()
+        hosts = src.execute("SELECT id, domain, COALESCE(title, '') FROM wiki").fetchall()
+        src.close()  # release the crawl DB read snapshot before the slow index write
+        src = None
+
         anchors = defaultdict(list)
-        for dst, anchor in src.execute(
-                "SELECT DISTINCT dst_site_id, anchor FROM links WHERE anchor IS NOT NULL "
-                "AND anchor != '' AND src_site_id != dst_site_id"):
+        for dst, anchor in anchor_rows:
             bucket = anchors[dst]
             if len(bucket) < ANCHORS_PER_HOST:
                 bucket.append(" ".join(anchor.split())[:ANCHOR_MAX_CHARS])
+        del anchor_rows
+
         rows = 0
-        for site, domain, title in src.execute("SELECT id, domain, COALESCE(title, '') FROM wiki"):
+        for site, domain, title in hosts:
             category = categories.get(site)
             hidden = category == CSAM
             excerpt = "" if hidden else (excerpts.get(site) or "")
@@ -143,7 +153,8 @@ def build(db_path, out_path) -> dict:
         out.commit()
     finally:
         out.close()
-        src.close()
+        if src is not None:
+            src.close()
     os.replace(tmp, out_path)
     return {"hosts": rows, "seconds": seconds}
 
@@ -163,7 +174,8 @@ def search(index_path, text: str, category: str = "", limit: int = 50, offset: i
     query = fts_query(text)
     if not query:
         return {"query": text, "total": 0, "rows": []}
-    conn = sqlite3.connect(Path(index_path).resolve().as_uri() + "?mode=ro", uri=True)
+    conn = sqlite3.connect(Path(index_path).resolve().as_uri() + "?mode=ro", uri=True,
+                           isolation_level=None)
     try:
         where, params = "fts MATCH ?", [query]
         if category:
@@ -236,7 +248,8 @@ class SearchIndex:
         built_at = None
         if self.ready:
             try:
-                conn = sqlite3.connect(self.index_path.resolve().as_uri() + "?mode=ro", uri=True)
+                conn = sqlite3.connect(self.index_path.resolve().as_uri() + "?mode=ro", uri=True,
+                                       isolation_level=None)
                 built_at = conn.execute("SELECT value FROM meta WHERE key='built_at'").fetchone()[0]
                 conn.close()
             except sqlite3.Error:

@@ -441,12 +441,14 @@ def main(argv=None):
                         help="Analyst data (labels, watchlists, alerts); the only database "
                              "the explorer writes to (default: analyst.sqlite next to --path).")
     parser.add_argument("--graph-refresh", type=float, default=600, metavar="SECONDS",
-                        help="Rebuild the graph snapshot this often (default: 600).")
+                        help="Rebuild the graph snapshot this often (default: 600). "
+                             "For 24/7 crawl+web use a larger value (e.g. 3600) to reduce DB load/WAL pinning.")
     parser.add_argument("--search-index", metavar="PATH", default=None,
                         help="Full-text search index, a derived file rebuilt in the background "
                              "(default: <db>.search.sqlite next to --path).")
     parser.add_argument("--search-refresh", type=float, default=900, metavar="SECONDS",
-                        help="Rebuild the search index this often (default: 900).")
+                        help="Rebuild the search index this often (default: 900). "
+                             "For 24/7 crawl+web use a larger value (e.g. 3600) to reduce DB load/WAL pinning.")
     parser.add_argument("--color", choices=("auto", "always", "never"), default="auto",
                         help="Colourise console output (default: auto, only on a TTY).")
     args = parser.parse_args(argv)

@@ -31,7 +31,10 @@ class ReadOnlyDatabase(_CrawlerDatabase):
         self.path = path  # base __init__ is bypassed; the memo rebuild needs this
         self.lock = threading.RLock()
         uri = Path(path).resolve().as_uri() + "?mode=ro"
-        self.conn = sqlite3.connect(uri, uri=True, check_same_thread=False)
+        # isolation_level=None (autocommit): a long-lived read transaction would
+        # pin the WAL and prevent checkpoints while the 24/7 crawler writes.
+        self.conn = sqlite3.connect(uri, uri=True, check_same_thread=False,
+                                    isolation_level=None)
         self.conn.execute("PRAGMA busy_timeout=5000")
         self.conn.execute("PRAGMA query_only=ON")
         self.site_cache = {}
