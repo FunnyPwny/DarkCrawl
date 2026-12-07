@@ -1,0 +1,12 @@
+# Pinned to the exact versions tested on the investigation machine (2026-12-01).
+# Interpreter: Python 3.11+ for --config (tomllib); the rest runs on 3.10.
+# The package metadata in pyproject.toml keeps ranges; this file is what an
+# investigation machine installs. chromedriver is fetched by selenium-manager;
+# record its version here when the browser is upgraded:
+#   chromedriver == <version>
+Pillow==13.0.0
+requests==2.34.2
+selenium==4.54.0
+networkx==3.7
+igraph==1.0.0
+PySocks==1.7.1

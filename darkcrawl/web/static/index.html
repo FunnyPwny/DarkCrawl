@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DarkCrawl explorer</title>
+<link rel="stylesheet" href="/static/style.css">
+<link rel="icon" href="data:,">
+</head>
+<body>
+<header>
+  <a class="brand" href="#/overview">DarkCrawl <span>explorer</span></a>
+  <form id="gsearch" role="search"><input id="globalq" type="search" placeholder="Search sites, text, accounts… try intitle: inurl: intext: inanchor: id:" aria-label="Search titles, page text, anchors and identifiers; dorks: intitle: inurl: site: intext: inanchor: id:"></form>
+  <div class="live"><span id="live-dot"></span><span id="live-text">connecting…</span></div>
+</header>
+<div id="layout">
+  <aside id="sidebar">
+    <nav>
+      <a href="#/overview" data-view="overview">Overview</a>
+      <div class="navgroup">Investigate</div>
+      <a href="#/sites" data-view="sites">Sites</a>
+      <a href="#/graph" data-view="graph">Graph</a>
+      <a href="#/identifiers" data-view="identifiers">Accounts &amp; wallets</a>
+      <a href="#/operators" data-view="operators">Operators</a>
+      <a href="#/copies" data-view="copies">Copies &amp; phishing</a>
+      <a href="#/watch" data-view="watch">Watchlist &amp; alerts <span id="alert-count"></span></a>
+      <div class="navgroup">Classification</div>
+      <a href="#/categories" data-view="categories">Categories &amp; languages</a>
+      <a href="#/evaluate" data-view="evaluate">Evaluate</a>
+      <div class="navgroup">Crawler</div>
+      <a href="#/activity" data-view="activity">Activity &amp; runs</a>
+      <a href="#/health" data-view="health">Fetch health</a>
+      <a href="#/captchas" data-view="captchas">CAPTCHAs</a>
+    </nav>
+    <div id="statsbar"></div>
+  </aside>
+  <main id="view"></main>
+</div>
+<footer>Local explorer · crawl database read-only · labels, watchlists and alerts in analyst.sqlite · no external requests</footer>
+<!-- Graph libraries (~1.5 MB) are lazy-loaded by app.js only when the Graph view opens. -->
+<script src="/static/app.js"></script>
+
+</body>
+</html>

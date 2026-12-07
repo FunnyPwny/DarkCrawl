@@ -1,0 +1,39 @@
+# Onion search engines used by --search-seeds. Copy this file to
+# search_engines.toml next to the database and edit it: engine addresses change.
+#
+# Each [[engine]] entry:
+#   name           label for the logs
+#   home           homepage URL; stored as an ordinary page and used as the
+#                  parent of every seed discovered through this engine
+#   query          result URL template for a query; {q} is the url-encoded query
+#   page_url       optional template for result page N; {q} and {page}.
+#                  Default: query + "&page={page}"
+#   page_stride    optional: {page} is replaced by (page-1)*page_stride
+#                  (for offset-based pagination, e.g. 30 for DuckDuckGo)
+#   min_query_len  queries shorter than this are skipped for this engine
+#
+# All URLs must stay on the engine's own .onion host — the crawler never
+# contacts the clearnet.
+
+# Fake v3 .onion addresses below (syntactically valid checksums, not real
+# services). Replace them with real engine addresses before use.
+[[engine]]
+name = "ExampleEngine"
+home = "http://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaam2dqd.onion/"
+query = "http://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaam2dqd.onion/search/?q={q}"
+min_query_len = 1
+
+# Example with offset-based pagination (replace with a real v3 .onion address):
+# [[engine]]
+# name = "AnotherEngine"
+# home = "https://ceirceirceirceirceirceirceirceirceirceirceirceircei7l4yd.onion/"
+# query = "https://ceirceirceirceirceirceirceirceirceirceirceirceircei7l4yd.onion/html/?q={q}"
+# page_url = "https://ceirceirceirceirceirceirceirceirceirceirceirceircei7l4yd.onion/html/?q={q}&s={page}"
+# page_stride = 30
+# min_query_len = 1
+
+[[engine]]
+name = "ExampleEngine2"
+home = "http://mfrggzdbmjrwiylcmnsgcytdmrqwey3emfrggzdbmjrwiylcmnslovid.onion/"
+query = "http://mfrggzdbmjrwiylcmnsgcytdmrqwey3emfrggzdbmjrwiylcmnslovid.onion/search/?q={q}"
+min_query_len = 2

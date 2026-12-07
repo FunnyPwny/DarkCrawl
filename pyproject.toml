@@ -1,0 +1,42 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "darkcrawl-v3"
+version = "3.2.0"
+description = "Crawl v3 .onion sites over Tor into SQLite, with graph exports"
+requires-python = ">=3.10"
+dependencies = [
+    "requests>=2.31,<3",
+    "Pillow>=10,<14",
+    "selenium>=4.20,<5",
+    "networkx>=3.2,<4",
+    "igraph>=1.0,<2",
+    "PySocks>=1.7,<2",
+]
+
+[project.scripts]
+darkcrawl = "darkcrawl.cli:main"
+darkcrawl-web = "darkcrawl.web.server:main"
+
+[tool.setuptools]
+packages = ["darkcrawl", "darkcrawl.web"]
+
+[tool.setuptools.package-data]
+"darkcrawl.web" = ["static/*", "README.md"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP"]
+# E501 is not enforced: no code formatter runs in this project, and most long
+# lines are unsplittable literals (regexes, SQL, URLs). Keep lines reasonable.
+ignore = ["E501"]
+
+[tool.mypy]
+python_version = "3.10"
+ignore_missing_imports = true
+check_untyped_defs = true

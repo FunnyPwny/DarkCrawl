@@ -1,0 +1,22 @@
+# virtualenv and caches
+.venv/
+__pycache__/
+*.pyc
+.mypy_cache/
+.ruff_cache/
+
+# crawl databases, their WAL sidecars and seeds (multi-GB, machine-local)
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite.bak-*
+*.seeds.json
+
+# generated exports (multi-GB)
+outputs/
+
+# local config overrides (config.example.toml is tracked)
+config.toml
+search_engines.toml
+*.tmp
+
