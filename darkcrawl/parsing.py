@@ -87,6 +87,7 @@ class _LinkParser(HTMLParser):
         self.title = None
         self._in_title = False
         self._title_done = False
+        self._svg_depth = 0
         self._title_parts = []
         self._title_chars = 0
         self._anchor_href = None
@@ -105,7 +106,9 @@ class _LinkParser(HTMLParser):
         # Only the document title counts. Modern pages often contain many
         # nested SVG <title> elements (icon labels, social links); concatenating
         # them produced labels like "CIA...Arrow Right Icon...Instagram".
-        if tag == "title" and not self._title_done:
+        if tag == "svg":
+            self._svg_depth += 1
+        if tag == "title" and not self._title_done and not self._svg_depth:
             self._in_title = True
         elif tag == "a":
             # Sloppy markup often omits </a>: a new anchor closes the previous one.
@@ -123,6 +126,8 @@ class _LinkParser(HTMLParser):
                     self.refresh_urls.append(target)
 
     def handle_endtag(self, tag):
+        if tag == "svg" and self._svg_depth:
+            self._svg_depth -= 1
         if tag == "title" and self._in_title:
             self._in_title = False
             self._title_done = True
@@ -156,8 +161,9 @@ def _canonical_onion_url(link: str) -> str | None:
         return None
     if parsed.scheme not in ("http", "https") or not is_v3_onion(host):
         return None
-    # Page identity has no port: a link to :8080 must not be fetched on :80.
-    if port not in (None, 80, 443):
+    # Page identity has no port: accept only the scheme's own default, or a
+    # link to :8080 would be fetched on :80 (and :443 on http is a different service).
+    if port not in (None, 80 if parsed.scheme == "http" else 443):
         return None
     path = canonical_path(parsed)
     if len(path) > config.MAX_PATH_LENGTH:

@@ -63,7 +63,7 @@ Useful options:
 | `--tor-config FILE` | Bridge TOML for managed Tor (default: `tor_bridges.toml` next to the database). See `tor_bridges.example.toml`. |
 | `--tor-instances N` | Managed Tor processes to start; each needs a distinct bridge line. |
 | `--tor-check` | Probe the transports and bootstrap every configured bridge, print a report and exit. |
-| `--max-per-host N` | Cap pages fetched from one host per run. |
+| `--max-per-host N` | Cap pages **stored** from one host per run (failures and challenges do not count). |
 | `--max-per-pattern N` | Cap pages per templated path family like `/page/123` (default 50). |
 | `--strategy NAME` | `shallow` (default), `site-first` (discover hosts), `popular`, or `wiki` (link lists and wiki/directory hosts first, by how many unfetched hosts they link to; needs `--categorize`). |
 | `--retry-failed` | Requeue pages previously marked failed. |
@@ -170,7 +170,8 @@ above favours breadth, and the knobs below change it:
 
 - `--max-depth N`: links deeper than N are not queued at all, so the crawl stays near
   its seeds.
-- `--max-per-host N`: caps the pages taken from any single host.
+- `--max-per-host N`: caps the pages stored from any single host (failed fetches do
+  not consume the budget).
 - `--max-per-pattern N`: caps templated families such as `/item/{id}` at queue time.
 - `--host-cooldown S`: the minimum gap between two requests to the same host.
 - `--recrawl-days N`: when finished pages become due again.
@@ -592,6 +593,6 @@ See [TESTS.md](TESTS.md) for the per-module test map and conventions.
 `tests/test_docs.py` keeps the flag table, category list, API list and test names
 in this documentation in sync with the code. Lint/type-check configs live in
 `pyproject.toml`: run `ruff check darkcrawl tests` and `mypy darkcrawl` (the
-project baseline is 25 known errors; `mypy .` also checks the tests and is not the
+project baseline is 0 known errors; `mypy .` also checks the tests and is not the
 baseline). `E501` (line length) is deliberately not enforced — no formatter runs
 here and most long lines are unsplittable literals.

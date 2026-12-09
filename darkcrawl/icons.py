@@ -8,6 +8,7 @@ document that can carry script.
 import hashlib
 import io
 import logging
+from urllib.parse import urljoin, urlparse
 
 from PIL import Image, ImageDraw
 
@@ -67,30 +68,53 @@ def identicon(seed: str) -> bytes:
     return out.getvalue()
 
 
+def _onion_http(url: str) -> bool:
+    """True for an http(s) URL on a .onion host: icons never leave the onion network."""
+    try:
+        parsed = urlparse(url)
+    except ValueError:
+        return False
+    return parsed.scheme in ("http", "https") and (parsed.hostname or "").lower().endswith(".onion")
+
+
 def fetch_icon(session, candidates: list) -> tuple[bytes, str] | None:
-    """Try the candidate URLs in order; return (original bytes, source URL) or None."""
+    """Try the candidate URLs in order; return (original bytes, source URL) or None.
+
+    Redirects are followed hop by hop, like the light fetch pass, and only while
+    the target stays on the onion network.
+    """
     for url in candidates[:config.ICON_CANDIDATES]:
-        if stop_event.is_set():
-            return None
-        try:
-            response = session.get(url, timeout=(config.ICON_CONNECT_TIMEOUT, config.ICON_READ_TIMEOUT),
-                                   stream=True, allow_redirects=False)
-        except Exception:  # network failure: try the next candidate
-            continue
-        with response:
-            if response.status_code != 200:
-                continue
-            body = bytearray()
+        current = url
+        for _hop in range(config.MAX_REDIRECTS + 1):
+            if stop_event.is_set() or not _onion_http(current):
+                break
             try:
-                for chunk in response.iter_content(chunk_size=4096):
-                    body.extend(chunk)
-                    if len(body) > config.ICON_MAX_BYTES:
+                response = session.get(
+                    current, timeout=(config.ICON_CONNECT_TIMEOUT, config.ICON_READ_TIMEOUT),
+                    stream=True, allow_redirects=False)
+            except Exception:  # network failure: try the next candidate
+                break
+            with response:
+                if response.is_redirect:
+                    target = urljoin(current, response.headers.get("Location", ""))
+                    if target == current:  # no Location (or a self-redirect): stop
                         break
-            except Exception:
-                continue
-        data = accept_icon(bytes(body))
-        if data is not None:
-            return data, url
+                    current = target
+                    continue
+                if response.status_code != 200:
+                    break
+                body = bytearray()
+                try:
+                    for chunk in response.iter_content(chunk_size=4096):
+                        body.extend(chunk)
+                        if len(body) > config.ICON_MAX_BYTES:
+                            break
+                except Exception:
+                    break
+            data = accept_icon(bytes(body))
+            if data is not None:
+                return data, current
+            break
     return None
 
 

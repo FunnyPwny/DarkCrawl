@@ -334,6 +334,17 @@ class TestCrawl(unittest.TestCase):
         self.assertEqual(self.driver.visited, [f"http://{HOST_A}/"])
         self.assertEqual(self.db.stats()["captcha"], 0)
 
+    def test_clearable_challenge_with_a_link_still_escalates(self):
+        seed(self.db, HOST_A)
+        url = f"http://{HOST_A}/"
+        # A challenge interstitial that also has a link and a script: the link
+        # count must not make needs_browser() decide it is a normal page.
+        html = ("<html><head><title>Making sure you're not a bot</title></head>"
+                f'<body><a href="{url}x">x</a><script>pow()</script></body></html>')
+        self.run_crawl({url: LightResult(url, html, [(url, 200, "Document")])}, [url])
+        self.assertEqual(self.driver.visited, [url])  # browser got the challenge
+        self.assertEqual(self.row(HOST_A)[0], STATE_CODES["done"])
+
     def test_browser_captcha_is_flagged(self):
         seed(self.db, HOST_A)
         self.driver = FakeDriver(captcha_html='<html><body><div class="g-recaptcha"></div></body></html>')

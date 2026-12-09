@@ -6,6 +6,7 @@ A real server is started on an ephemeral loopback port against a temporary DB.
 import http.client
 import json
 import os
+import socket
 import sys
 import tempfile
 import threading
@@ -13,6 +14,7 @@ import time
 import unittest
 from http.server import ThreadingHTTPServer
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -122,11 +124,12 @@ class TestWebData(unittest.TestCase):
         store._memo._values.clear()
         db = store.ReadOnlyDatabase(self.path)
         rows = store.host_summary(db)          # populates the memo
+        key = store._key(db, "host_summary")
         self.assertEqual(len(rows), 3)
         db.close()                             # request ends, connection closed
         with store._memo._lock:
-            ts, _v = store._memo._values["host_summary"]
-            store._memo._values["host_summary"] = (ts - 999, _v)  # force expiry
+            ts, _v = store._memo._values[key]
+            store._memo._values[key] = (ts - 999, _v)  # force expiry
         db2 = store.ReadOnlyDatabase(self.path)
         try:
             rows2 = store.host_summary(db2)    # stale -> background rebuild
@@ -138,7 +141,7 @@ class TestWebData(unittest.TestCase):
                 time.sleep(0.02)
             with store._memo._lock:
                 self.assertEqual(store._memo._refreshing, {})
-                ts2, v2 = store._memo._values["host_summary"]
+                ts2, v2 = store._memo._values[key]
             self.assertGreater(ts2, ts - 999)  # really rebuilt, not the stale copy
             self.assertEqual(len(v2), 3)
         finally:
@@ -205,6 +208,157 @@ class TestWebData(unittest.TestCase):
             self.assertNotEqual(db_version(db), before)
         finally:
             db.close()
+
+    def test_full_onion_addresses_search_the_domain(self):
+        addr = "a" * 56
+        # The index stores the label without ".onion": the suffix must not become a term.
+        self.assertEqual(fts_query(f"site:{addr}.onion"), f'domain: "{addr}"*')
+        self.assertEqual(fts_query(f"http://{addr}.onion/some/path"), f'"{addr}"*')
+
+    def test_cache_keys_do_not_collide_after_decoding(self):
+        self.assertNotEqual(web_server.query_key("/api/x", {"q": "a&z=1"}),
+                            web_server.query_key("/api/x", {"q": "a", "z": "1"}))
+
+    def test_run_without_attempts_is_not_counted_as_ok(self):
+        db = Database(self.path)
+        try:
+            db.start_run([])
+            db.commit()
+            row = store.runs_overview(db)[0]
+            self.assertEqual((row["attempts"], row["ok"]), (0, 0))
+        finally:
+            db.close()
+
+    def test_missing_host_text_does_not_hide_the_category(self):
+        db = Database(self.path)
+        try:
+            sid = db.conn.execute("SELECT id FROM wiki LIMIT 1").fetchone()[0]
+            db.replace_host_categories([(sid, "market", 1.0, "rules", None, "[]")], NOW)
+            db.conn.execute("DROP TABLE host_text")  # an older/newer schema, one table short
+            db.commit()
+            detail = store.host_detail(db, HOSTS[0], fresh=True)
+            self.assertEqual(detail["category"]["key"], "market")
+        finally:
+            db.close()
+
+    def test_graph_version_sees_frontier_state_changes(self):
+        from darkcrawl.web.graph import db_version
+        db = Database(self.path)
+        try:
+            pid = db.conn.execute("SELECT page_id FROM frontier LIMIT 1").fetchone()[0]
+            db.set_state(pid, "running")
+            db.commit()
+            before = db_version(db)
+            # Same rows, same ids, only the state changes: no other table moves.
+            db.set_state(pid, "pending")
+            db.commit()
+            self.assertNotEqual(db_version(db), before)
+        finally:
+            db.close()
+
+    def test_eval_next_wraps_around_from_a_random_start(self):
+        db = store.ReadOnlyDatabase(self.path)
+        try:
+            ids = [r[0] for r in db.conn.execute("SELECT id FROM wiki ORDER BY id")]
+            domains = dict(db.conn.execute("SELECT id, domain FROM wiki"))
+            labelled = {domains[i] for i in ids[1:]}  # everything but the lowest id
+            with mock.patch.object(store.random, "randint", return_value=ids[-1]):
+                payload = store.eval_next(db, labelled)
+            self.assertEqual(payload["domain"], domains[ids[0]])  # found after wrapping
+        finally:
+            db.close()
+
+    def test_memo_get_computes_once_for_concurrent_misses(self):
+        memo = store._Memo()
+        calls = []
+
+        def compute():
+            time.sleep(0.1)
+            calls.append(1)
+            return 42
+
+        results = []
+        threads = [threading.Thread(target=lambda: results.append(memo.get("k", 60, compute)))
+                   for _ in range(4)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        self.assertEqual(calls, [1])  # single-flight, not four scans
+        self.assertEqual(results, [42] * 4)
+
+    def test_graph_version_sees_in_place_page_updates(self):
+        from darkcrawl.web.graph import db_version
+        db = Database(self.path)
+        try:
+            pid = db.conn.execute("SELECT id FROM pages LIMIT 1").fetchone()[0]
+            db.set_content(pid, "hash", 100, "en")
+            db.commit()
+            before = db_version(db)
+            # Same ids and lengths, only the language changes: MAX(id) cannot see it.
+            db.set_content(pid, "hash", 100, "fr")
+            db.commit()
+            self.assertNotEqual(db_version(db), before)
+        finally:
+            db.close()
+
+    def test_unknown_category_filter_matches_stored_unknown(self):
+        from darkcrawl.web import search as web_search
+        db = Database(self.path)
+        try:
+            sid = db.conn.execute("SELECT id FROM wiki WHERE domain=?", (HOSTS[0],)).fetchone()[0]
+            db.replace_host_categories([(sid, "unknown", 0.0, "none", None, "[]")], NOW)
+            db.commit()
+        finally:
+            db.close()
+        with tempfile.TemporaryDirectory() as tmp:
+            index = Path(tmp) / "idx.sqlite"
+            web_search.build(Path(self.path), index)
+            # Triage stores the literal 'unknown': the filter must not look for NULL.
+            self.assertTrue(web_search.search(index, "Alpha", category="unknown")["rows"])
+
+    def test_identifiers_survive_a_missing_wallet_table(self):
+        db = Database(self.path)
+        try:
+            sid = db.conn.execute("SELECT id FROM wiki LIMIT 1").fetchone()[0]
+            db.add_identifiers(sid, {("btc", "1Abc")}, NOW)
+            db.conn.execute("DROP TABLE wallet_info")
+            db.commit()
+            self.assertTrue(store.identifiers_payload(db)["rows"])
+        finally:
+            db.close()
+
+    def test_host_detail_identifiers_survive_a_missing_wallet_table(self):
+        db = Database(self.path)
+        try:
+            sid = db.conn.execute("SELECT id FROM wiki LIMIT 1").fetchone()[0]
+            db.add_identifiers(sid, {("btc", "1Abc")}, NOW)
+            db.conn.execute("DROP TABLE wallet_info")
+            db.commit()
+            detail = store.host_detail(db, HOSTS[0], fresh=True)
+            self.assertEqual([i["value"] for i in detail["identifiers"]], ["1Abc"])
+        finally:
+            db.close()
+
+    def test_random_hosts_scan_is_bounded(self):
+        db = store.ReadOnlyDatabase(self.path)
+        try:
+            self.assertEqual(len(list(store._random_hosts(db, limit=2))), 2)
+        finally:
+            db.close()
+
+    def test_allowed_hosts_uses_the_bound_port_and_ipv6(self):
+        hosts = web_server._allowed_hosts("127.0.0.1", 4321)
+        self.assertIn("127.0.0.1:4321", hosts)
+        self.assertIn("[::1]:4321", hosts)
+        self.assertNotIn("127.0.0.1:0", hosts)
+        self.assertEqual(web_server.ExplorerServerV6.address_family, socket.AF_INET6)
+        with mock.patch.object(web_server.socket, "gethostbyname_ex",
+                               return_value=("h", [], ["192.168.1.5"])), \
+             mock.patch.object(web_server.socket, "getaddrinfo", return_value=[]):
+            wildcard = web_server._allowed_hosts("0.0.0.0", 4321)
+        self.assertIn("192.168.1.5:4321", wildcard)  # wildcard bind stays usable
+        self.assertNotIn("evil.example:4321", wildcard)  # no arbitrary names
 
     def test_fts_query_is_safe(self):
         self.assertEqual(fts_query("bitcoin mixer"), '"bitcoin" AND "mixer"*')
@@ -355,6 +509,48 @@ class TestWebServer(unittest.TestCase):
         self.assertEqual(status, 404)
         status, _, _ = self.get("/api/graph/community?id=abc")  # bad int -> default, no 500
         self.assertIn(status, (200, 404))
+
+    def test_chunked_post_is_refused(self):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        conn.putrequest("POST", "/api/tag")
+        conn.putheader("Host", f"127.0.0.1:{self.port}")
+        conn.putheader("Transfer-Encoding", "chunked")
+        conn.putheader("Content-Type", "application/json")
+        conn.putheader("X-DarkCrawl", "1")
+        conn.endheaders()
+        conn.send(b"5\r\nhello\r\n0\r\n\r\n")
+        resp = conn.getresponse()
+        body = resp.read()
+        conn.close()
+        # The body framing is not understood: refuse instead of desyncing keep-alive.
+        self.assertEqual(resp.status, 411)
+        self.assertIn("framing", json.loads(body)["error"])
+
+    def test_non_object_json_body_is_rejected(self):
+        for body in ([1, 2], "text", None, 3):
+            status, data = self.post("/api/tag", body)
+            self.assertEqual(status, 400, body)
+            self.assertIn("object", data["error"])
+
+    def test_default_search_index_names_do_not_collide(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "urls.sqlite"
+            legacy = Path(tmp) / "urls.search.sqlite"
+            legacy.write_text("", encoding="utf-8")
+            # An existing index from the old naming scheme is still used.
+            self.assertEqual(web_server.default_search_path(db), legacy)
+            current = Path(tmp) / "urls.sqlite.search.sqlite"
+            current.write_text("", encoding="utf-8")
+            self.assertEqual(web_server.default_search_path(db), current)
+            self.assertNotEqual(web_server.default_search_path(Path(tmp) / "a.sqlite"),
+                                web_server.default_search_path(Path(tmp) / "a.db"))
+
+    def test_response_cache_is_bounded_by_bytes(self):
+        cache = web_server.ResponseCache()
+        cache.MAX_BYTES = 10
+        cache.get(("a",), 60, lambda: b"12345678")
+        cache.get(("b",), 60, lambda: b"12345678")  # would exceed the cap: evicts
+        self.assertLessEqual(cache._bytes, cache.MAX_BYTES)
 
     def test_manual_tag_roundtrip(self):
         # POST /api/tag stores the analyst tag; /api/host then carries it, /api/tags lists it

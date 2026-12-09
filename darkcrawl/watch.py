@@ -17,6 +17,19 @@ run, so each new transition is reported again.
 import time
 
 MAX_KEYWORD_HITS = 200
+# Base58 identifiers: a different case is a different (usually invalid) address.
+CASE_SENSITIVE_IDENTIFIERS = {"btc", "xmr", "trx"}
+
+
+def identifier_matches(kind: str, stored: str, watched: str) -> bool:
+    """Compare an identifier the way its encoding requires.
+
+    Base58 values (Bitcoin, Monero, Tron) are case-sensitive: differing case is
+    a different, usually invalid, address. Everything else is case-insensitive.
+    """
+    if kind in CASE_SENSITIVE_IDENTIFIERS:
+        return stored == watched
+    return stored.lower() == watched.lower()
 
 
 def generate_alerts(analyst, ctx: dict) -> int:
@@ -32,9 +45,19 @@ def generate_alerts(analyst, ctx: dict) -> int:
     day = time.strftime("%Y-%m-%d %H:%M")
     rows = []
 
-    def members(mapping: dict, sid: int) -> list:
+    def invert(mapping: dict) -> dict:
+        out: dict = {}
+        for member, cluster in mapping.items():
+            out.setdefault(cluster, []).append(member)
+        return out
+
+    # Inverted once per run: scanning every host for every watch is O(watches x hosts).
+    family_index = invert(ctx["family_of"])
+    operator_index = invert(ctx["operator_of"])
+
+    def members(mapping: dict, index: dict, sid: int) -> list:
         cid = mapping.get(sid)
-        return [] if cid is None else [s for s, c in mapping.items() if c == cid and s != sid]
+        return [] if cid is None else [s for s in index.get(cid, ()) if s != sid]
 
     for w in watches:
         wid, kind, value = w["id"], w["kind"], w["value"]
@@ -46,9 +69,9 @@ def generate_alerts(analyst, ctx: dict) -> int:
                 if related == sid and flag in ("phishing_suspected", "copy_of"):
                     label = "suspected phishing copy" if flag == "phishing_suspected" else "unverified copy"
                     rows.append((wid, "copy", domain_of[copy], label))
-            for m in members(ctx["family_of"], sid):
+            for m in members(ctx["family_of"], family_index, sid):
                 rows.append((wid, "mirror", domain_of[m], "new member of its mirror family"))
-            for m in members(ctx["operator_of"], sid):
+            for m in members(ctx["operator_of"], operator_index, sid):
                 rows.append((wid, "operator", domain_of[m], "same operator (shared identifier)"))
             prev = ctx["previous"].get(sid)
             if prev is not None:
@@ -62,9 +85,8 @@ def generate_alerts(analyst, ctx: dict) -> int:
                 elif old_alive == 0 and new_alive == 1:
                     rows.append((wid, "online", value, f"back online ({day})"))
         elif kind == "identifier":
-            needle = value.lower()
             for sid, ikind, ivalue in ctx["identifiers"]:
-                if ivalue.lower() == needle:
+                if identifier_matches(ikind, ivalue, value):
                     rows.append((wid, "identifier", domain_of[sid], f"publishes {ikind} {ivalue}"))
         elif kind == "keyword":
             hits = 0
@@ -78,6 +100,6 @@ def generate_alerts(analyst, ctx: dict) -> int:
         elif kind == "operator":
             sid = site_of.get(value)
             if sid is not None:
-                for m in members(ctx["operator_of"], sid):
+                for m in members(ctx["operator_of"], operator_index, sid):
                     rows.append((wid, "operator", domain_of[m], f"same operator as {value}"))
     return analyst.add_alerts(rows) if rows else 0

@@ -73,6 +73,7 @@ BLOCKED_RESOURCE_PATTERNS = [
 MAX_PER_PATTERN = 50
 # Crawl breadth limits (0 = unlimited); also settable via --max-per-host /
 # --max-depth, whose defaults come from here so a settings file can set them.
+# MAX_PER_HOST caps pages *stored* per host: failures and challenges are not pages.
 MAX_PER_HOST = 0
 # 10 keeps the frontier finishable: at depth 12 the pending backlog reached
 # 4.5M pages (~9 days at the time), while real sites rarely need more than 10.
@@ -206,4 +207,10 @@ def load_overrides(path) -> dict:
             raise ValueError(f"{path}: {name} must not be negative, got {value!r}")
         checked[name] = value
     globals().update(checked)
+    if "TOR_SOCKS_PORT" in checked:
+        # TOR_PROXY / TOR_SOCKS_URL are derived from the port: recompute them or
+        # make_session(None) / make_driver(None) keep using the old one.
+        port = checked["TOR_SOCKS_PORT"]
+        globals()["TOR_PROXY"] = f"socks5://127.0.0.1:{port}"
+        globals()["TOR_SOCKS_URL"] = f"socks5h://127.0.0.1:{port}"
     return checked

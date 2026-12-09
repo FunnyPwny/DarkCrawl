@@ -69,6 +69,13 @@ class AnalystDB:
             self.conn.commit()
             return cur
 
+    def _write_returning(self, sql, params=()):
+        """Run a write and return its RETURNING row (lastrowid is stale after an upsert)."""
+        with self.lock:
+            row = self.conn.execute(sql, params).fetchone()
+            self.conn.commit()
+            return row
+
     # ------------------------------------------------------------ labels
     def set_label(self, domain: str, category: str, predicted: str | None):
         self._write("INSERT INTO labels (domain, category, predicted, labelled_at) VALUES (?, ?, ?, ?) "
@@ -77,7 +84,8 @@ class AnalystDB:
                     (domain, category, predicted, time.time()))
 
     def labels(self) -> dict:
-        return {d: c for d, c in self.conn.execute("SELECT domain, category FROM labels")}
+        with self.lock:  # the connection is shared (check_same_thread=False)
+            return {d: c for d, c in self.conn.execute("SELECT domain, category FROM labels")}
 
     # --------------------------------------------------------- watchlist
     def add_watch(self, kind: str, value: str, note: str = "") -> int:
@@ -88,21 +96,26 @@ class AnalystDB:
             value = value.lower()
         if not value:
             raise ValueError("empty watch value")
-        cur = self._write("INSERT INTO watchlist (kind, value, note, created_at) VALUES (?, ?, ?, ?) "
-                          "ON CONFLICT(kind, value) DO UPDATE SET note = excluded.note",
-                          (kind, value, note or None, time.time()))
-        return cur.lastrowid
+        row = self._write_returning(
+            "INSERT INTO watchlist (kind, value, note, created_at) VALUES (?, ?, ?, ?) "
+            "ON CONFLICT(kind, value) DO UPDATE SET note = excluded.note RETURNING id",
+            (kind, value, note or None, time.time()))
+        return row[0] if row else 0
 
     def remove_watch(self, watch_id: int):
         self._write("DELETE FROM watchlist WHERE id = ?", (watch_id,))
 
     def watches(self) -> list:
-        return [{"id": i, "kind": k, "value": v, "note": n or "", "created_at": c}
-                for i, k, v, n, c in self.conn.execute(
-                    "SELECT id, kind, value, note, created_at FROM watchlist ORDER BY kind, value")]
+        with self.lock:
+            return [{"id": i, "kind": k, "value": v, "note": n or "", "created_at": c}
+                    for i, k, v, n, c in self.conn.execute(
+                        "SELECT id, kind, value, note, created_at FROM watchlist "
+                        "ORDER BY kind, value")]
 
     def watched_hosts(self) -> set:
-        return {v for (v,) in self.conn.execute("SELECT value FROM watchlist WHERE kind = 'host'")}
+        with self.lock:
+            return {v for (v,) in self.conn.execute(
+                "SELECT value FROM watchlist WHERE kind = 'host'")}
 
     # ------------------------------------------------------------ alerts
     def add_alerts(self, rows: list) -> int:
@@ -117,16 +130,19 @@ class AnalystDB:
 
     def alerts(self, include_acknowledged: bool = False, limit: int = 500) -> list:
         where = "" if include_acknowledged else "WHERE a.acknowledged_at IS NULL"
-        return [{"id": i, "watch": {"kind": wk, "value": wv, "note": wn or ""}, "kind": k,
-                 "domain": d, "detail": det, "created_at": c, "acknowledged_at": ack}
-                for i, wk, wv, wn, k, d, det, c, ack in self.conn.execute(
-                    "SELECT a.id, w.kind, w.value, w.note, a.kind, a.domain, a.detail, "
-                    f"a.created_at, a.acknowledged_at FROM alerts a JOIN watchlist w ON w.id = a.watch_id "
-                    f"{where} ORDER BY a.created_at DESC LIMIT ?", (limit,))]
+        with self.lock:
+            return [{"id": i, "watch": {"kind": wk, "value": wv, "note": wn or ""}, "kind": k,
+                     "domain": d, "detail": det, "created_at": c, "acknowledged_at": ack}
+                    for i, wk, wv, wn, k, d, det, c, ack in self.conn.execute(
+                        "SELECT a.id, w.kind, w.value, w.note, a.kind, a.domain, a.detail, "
+                        "a.created_at, a.acknowledged_at FROM alerts a "
+                        "JOIN watchlist w ON w.id = a.watch_id "
+                        f"{where} ORDER BY a.created_at DESC LIMIT ?", (limit,))]
 
     def open_alert_count(self) -> int:
-        return self.conn.execute(
-            "SELECT COUNT(*) FROM alerts WHERE acknowledged_at IS NULL").fetchone()[0]
+        with self.lock:
+            return self.conn.execute(
+                "SELECT COUNT(*) FROM alerts WHERE acknowledged_at IS NULL").fetchone()[0]
 
     def acknowledge(self, ids: list | None = None):
         if ids is None:
@@ -165,7 +181,7 @@ def evaluation_metrics(labels: dict, predicted: dict) -> dict:
     n = len(pairs)
     predicted_known = [(t, p) for t, p in pairs if p != "unknown"]
     correct = sum(1 for t, p in predicted_known if t == p)
-    cats = sorted({t for t, _ in pairs} | {p for _, p in pairs} - {"unknown"})
+    cats = sorted(({t for t, _ in pairs} | {p for _, p in pairs}) - {"unknown"})
     per = []
     for c in cats:
         tp = sum(1 for t, p in pairs if t == c and p == c)

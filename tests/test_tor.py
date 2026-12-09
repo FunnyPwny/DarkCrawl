@@ -210,6 +210,24 @@ class TestTorInstance(unittest.TestCase):
             inst._log_fh = None
             _release_ports(inst.socks_port, inst.control_port)
 
+    def test_ok_survives_the_process_being_cleared_mid_check(self):
+        class Vanishing(TorInstance):
+            @property
+            def process(self):
+                self.reads = getattr(self, "reads", 0) + 1
+                return SimpleNamespace(poll=lambda: None) if self.reads == 1 else None
+
+            @process.setter
+            def process(self, value):
+                pass
+
+        inst = Vanishing("v", "obfs4", None, _free_port(), _free_port(), Path(self.tmp.name))
+        try:
+            # Reading self.process twice would hit None.poll(); one read must not.
+            self.assertFalse(inst.ok())
+        finally:
+            _release_ports(inst.socks_port, inst.control_port)
+
     def test_failure_reason_names_the_stalled_phase(self):
         inst = self.instance()
         inst.last_error = "bootstrap timeout after 120s"

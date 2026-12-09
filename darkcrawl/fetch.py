@@ -4,13 +4,14 @@ import re
 import socket
 import time
 from dataclasses import dataclass
-from urllib.parse import urljoin, urlparse
+from urllib.parse import urljoin
 
 import requests
 
 from . import config
 from .codes import Onion
 from .runtime import stop_event
+from .urls import is_crawlable_url
 
 SCRIPT_RE = re.compile(r"<script\b", re.IGNORECASE)
 NOSCRIPT_RE = re.compile(r"<noscript\b", re.IGNORECASE)
@@ -54,8 +55,7 @@ def make_session(tor_port: int | None = None) -> requests.Session:
 
 
 def is_onion_url(url: str) -> bool:
-    host = urlparse(url).hostname or ""
-    return host.endswith(".onion")
+    return is_crawlable_url(url)
 
 
 def _control_command(sock, reader, command: str) -> list[str]:
@@ -277,7 +277,7 @@ def fetch_light(session: requests.Session, url: str) -> LightResult:
     except requests.RequestException as exc:
         # Log the exception class only; its message can contain untrusted server content.
         # (onion_error reads Tor's SOCKS reply code: no server was reached.)
-        return done(final_url=url, html="", responses=responses,
+        return done(final_url=current, html="", responses=responses,
                     error=onion_error(exc) or type(exc).__name__)
 
 

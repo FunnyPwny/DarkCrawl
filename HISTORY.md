@@ -30,15 +30,21 @@ to triage, exports and a local explorer.
   reports, site icons, the compaction tool, and the refactors that split the code into
   modules.
 
-## Where it is now (as of 4 December 2026)
+## Where it is now (as of 10 December 2026)
 
 - **Data:** about 60,000 sites, 12 million pages and 60 million links, held in one
-  SQLite database of about 10 GB. About 4.5 million pages are still pending.
-- **Code:** a package of about 45 modules, with 240+ offline tests and a security
-  analysis (`SECURITY_ANALYSIS.md`).
+  SQLite database of about 10 GB. About 4.5 million pages are still pending (last
+  measured on 4 December).
+- **Code:** a package of about 46 modules and 326 offline tests, with a security
+  analysis (`SECURITY_ANALYSIS.md`). `ruff` and `mypy` are clean.
+- **Tor:** the system daemon, or managed bridge instances started by the crawler
+  (`tor_manager.py`) from `tor_bridges.toml`; `--tor-check` reports which
+  transports actually bootstrap.
 - **Safety rules:** Tor only, no content stored beyond metadata and a short text
   excerpt, no icons or images from hosts flagged `csam_suspected`, read-only explorer
-  with a write path only for analyst labels (including manual tags).
+  with a write path only for analyst labels (including manual tags). Bridge lines
+  stay in a 0600, git-ignored file and are never logged, stored or served; the
+  browser sandbox masks `/etc/tor`.
 - **Documentation:** `README.md` (usage), `DATABASE.md` (schema), `TRIAGE.md` (how
   categories are decided), `SECURITY_ANALYSIS.md` (threats and mitigations),
   `darkcrawl/web/README.md` (explorer), `TESTS.md` (test map), and this file (provenance).
@@ -63,7 +69,7 @@ fetched and stored images of newly flagged hosts are dropped.
 - Added `LICENSE` (MIT) and `tests/test_docs.py`, which fails the suite when a
   documented flag, category, method, API route, test name or relative link drifts.
 
-## 2026-12-09 — managed Tor, bridge diagnostics and a review pass (v3.3.0)
+## 2026-12-09 — managed Tor and bridge diagnostics (v3.3.0)
 
 - **Managed Tor** (`tor_manager.py`): the crawler can now start its own Tor
   processes, each with its own `DataDirectory`, SOCKS port, control port and
@@ -100,3 +106,33 @@ fetched and stored images of newly flagged hosts are dropped.
 - **Tests**: 284 offline tests across 11 modules; `test_tor` covers bridge
   config validation, the PT probe, torrc generation, parallel startup and
   cancellation. `mypy` baseline is 25 known errors.
+
+## 2026-12-10 — review hardening (v3.3.1)
+
+- **URL identity**: canonicalisation is idempotent (path `;params` folded back
+  in, control characters stay percent-encoded), and one crawlable-URL rule
+  (v3 onion + the scheme's own default port) now governs links *and* redirects.
+- **Crawl loop**: a browser-clearable challenge always escalates instead of
+  being stored as a page, single-worker fetches are guarded like executor ones,
+  `browser_tried` is cleared when a page is requeued, and the `--retry-*` flags
+  lift the recrawl window so retried pages are not re-marked done.
+- **Tor lifecycle**: schema migrations no longer block read-only opens (and a
+  failed migration rolls back), managed instances get unique directories and
+  sanitised labels, Ctrl+C cancels a bootstrap immediately, pool shutdown no
+  longer races the health thread, and the control-port shortcut is tied to the
+  SOCKS port.
+- **Explorer**: `change_counter` triggers invalidate the graph on in-place page,
+  title and frontier updates; memos are single-flight; caches and the evaluation
+  scan are bounded; the "unknown" category filter matches triage's literal;
+  IPv6, wildcard and port-0 binds work; identifiers survive a missing
+  `wallet_info`; chunked/non-object POSTs are refused; the search index skips
+  unchanged databases.
+- **Parsing and exports**: SVG titles no longer claim the document title, CSV
+  formula prefixes are neutralised, graph filters do not mutate their input,
+  icons follow onion-only redirects and requeue changed candidates, and an
+  oversized PGP packet is skipped instead of aborting the crawl.
+- **Seeding and wallets**: quick and full seed passes keep separate cursors, an
+  expired cooldown no longer aborts an engine, and Electrum replies are
+  validated and committed incrementally.
+- **Docs and tests**: `DATABASE.md`, `SECURITY_ANALYSIS.md`, `README.md`,
+  `TESTS.md` and this file updated. 326 offline tests; `ruff` and `mypy` clean.

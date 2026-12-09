@@ -137,8 +137,15 @@ class TestDatabase(unittest.TestCase):
         self.db.set_state(pid_b, "failed")
         for host in (HOST_A, HOST_B):
             self.db.mark_host_failure(host, NOW, 60, 86400)
+        sid_a = self.db.site_id(HOST_A, NOW)
+        self.db.conn.execute(
+            "INSERT INTO directories (site_id, scheme, path, last_crawled) "
+            "VALUES (?, ?, ?, ?)", (sid_a, 0, "/", NOW + 50))
         self.db.commit()
         self.assertEqual(self.db.retry_failed_between(NOW, NOW + 200), 1)
+        # The recrawl window must not re-mark a deliberately retried page as done.
+        self.assertIsNone(self.db.conn.execute(
+            "SELECT last_crawled FROM directories WHERE site_id = ?", (sid_a,)).fetchone()[0])
         self.assertEqual(self.db.next_pending(now=NOW + 1)[0], pid_a)
         self.assertEqual(self.db.conn.execute(
             "SELECT state FROM frontier WHERE page_id=?", (pid_b,)).fetchone()[0],
@@ -200,6 +207,15 @@ class TestDatabase(unittest.TestCase):
         self.db.commit()
         self.assertEqual(self.db.conn.execute(
             "SELECT priority FROM frontier WHERE page_id=?", (pid,)).fetchone()[0], 1)
+        # A second *new* link to the same page counts again; a re-seen one does not
+        # (the existence check is batched, so this guards the accounting).
+        src2 = seed(self.db, HOST_C, "/other")
+        self.db.add_links_many([
+            (src2, pid, self.db.site_id(HOST_C, NOW), site, NOW, "href"),
+            (src, pid, self.db.site_id(HOST_B, NOW), site, NOW, "href")])
+        self.db.commit()
+        self.assertEqual(self.db.conn.execute(
+            "SELECT priority FROM frontier WHERE page_id=?", (pid,)).fetchone()[0], 2)
         self.db.set_state(pid, "done")
         self.assertEqual(self.db.conn.execute(
             "SELECT done_count FROM wiki WHERE id=?", (site,)).fetchone()[0], 1)
@@ -348,6 +364,68 @@ class TestDatabaseOpen(unittest.TestCase):
             self.assertEqual(db.conn.total_changes, 0)
             db.close()
 
+    def test_pending_migrations_add_missing_columns(self):
+        import sqlite3
+
+        from darkcrawl.db_schema import SCHEMA_VERSION
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "old.sqlite")
+            conn = sqlite3.connect(path)
+            # A database from before the Tor telemetry columns existed.
+            conn.execute("CREATE TABLE fetch_attempts (id INTEGER PRIMARY KEY, run_id INTEGER, "
+                         "page_id INTEGER, at REAL NOT NULL, source TEXT NOT NULL, "
+                         "status INTEGER, error TEXT, duration REAL)")
+            conn.commit()
+            conn.close()
+            db = Database(path)
+            columns = {r[1] for r in db.conn.execute("PRAGMA table_info(fetch_attempts)")}
+            self.assertTrue({"tor_instance", "tor_transport"} <= columns)
+            self.assertEqual(
+                db.conn.execute("PRAGMA user_version").fetchone()[0], SCHEMA_VERSION)
+            db.close()
+
+    def test_open_does_not_wait_for_a_locked_database(self):
+        import sqlite3
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "locked.sqlite")
+            Database(path).close()
+            holder = sqlite3.connect(path)
+            holder.execute("PRAGMA user_version = 0")  # pretend an old database
+            holder.execute("BEGIN IMMEDIATE")
+            started = time.monotonic()
+            try:
+                db = Database(path)  # must not raise or wait the 5 s busy timeout
+                elapsed = time.monotonic() - started
+            finally:
+                holder.execute("ROLLBACK")
+                holder.close()
+            db.close()
+            self.assertLess(elapsed, 3)
+
+    def test_failed_migration_is_rolled_back(self):
+        import sqlite3
+        from unittest import mock
+
+        from darkcrawl import db_schema
+        with tempfile.TemporaryDirectory() as tmp:
+            conn = sqlite3.connect(os.path.join(tmp, "m.sqlite"))
+            try:
+                conn.execute("CREATE TABLE probe (a INTEGER)")
+                conn.commit()
+
+                def boom(c):
+                    c.execute("ALTER TABLE probe ADD COLUMN b INTEGER")
+                    raise RuntimeError("boom")
+
+                with mock.patch.object(db_schema, "MIGRATIONS", ((1, boom),)):
+                    with self.assertRaises(RuntimeError):
+                        db_schema.migrate(conn)
+                # DDL is transactional: the column and the version are both gone.
+                self.assertNotIn("b", {r[1] for r in conn.execute("PRAGMA table_info(probe)")})
+                self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 0)
+            finally:
+                conn.close()
+
     def test_missing_objects_are_created(self):
         from darkcrawl.db import schema_complete
         with tempfile.TemporaryDirectory() as tmp:
@@ -387,8 +465,12 @@ class TestCompaction(unittest.TestCase):
             plan = maintenance.compact(path)["plan"]
             self.assertEqual(plan["redundant_pattern_rows"], 50)
             self.assertTrue(plan["drop_idx_pages_site"])
-            self.assertEqual(sqlite3.connect(path).execute(
-                "SELECT COUNT(*) FROM path_patterns").fetchone()[0], 51)  # dry run: untouched
+            dry = sqlite3.connect(path)
+            try:
+                self.assertEqual(dry.execute(
+                    "SELECT COUNT(*) FROM path_patterns").fetchone()[0], 51)  # dry run: untouched
+            finally:
+                dry.close()
             report = maintenance.compact(path, apply=True)
             self.assertTrue(os.path.exists(report["backup"]))
             check = sqlite3.connect(path)
@@ -425,8 +507,12 @@ class TestTitleHistory(unittest.TestCase):
             for when, title in ((1, "Shop"), (2, "Shop"), (3, "Shop v2"), (4, "Shop v2")):
                 db.record_title(sid, title, float(when))
             db.commit()
-            rows = sqlite3.connect(os.path.join(tmp, "t.sqlite")).execute(
-                "SELECT title FROM title_history ORDER BY seen_at").fetchall()
+            history = sqlite3.connect(os.path.join(tmp, "t.sqlite"))
+            try:
+                rows = history.execute(
+                    "SELECT title FROM title_history ORDER BY seen_at").fetchall()
+            finally:
+                history.close()
             self.assertEqual(rows, [("Shop",), ("Shop v2",)])
             db.close()
 
@@ -449,7 +535,11 @@ class TestTitleCleanup(unittest.TestCase):
             db.close()
             self.assertEqual(maintenance.compact(path)["plan"]["titles_to_clean"], 2)
             maintenance.compact(path, apply=True)
-            titles = dict(sqlite3.connect(path).execute("SELECT domain, title FROM wiki"))
+            titles_conn = sqlite3.connect(path)
+            try:
+                titles = dict(titles_conn.execute("SELECT domain, title FROM wiki"))
+            finally:
+                titles_conn.close()
             self.assertIsNone(titles[HOST_A])
             self.assertEqual(len(titles[HOST_B]), 200)
             self.assertEqual(titles[HOST_C], "Thrive Market")

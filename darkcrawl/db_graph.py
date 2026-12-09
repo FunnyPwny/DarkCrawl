@@ -17,16 +17,23 @@ class GraphStore(StoreBase):
         """
         params = []
         new_links: dict = {}  # dst_page_id -> links not seen before (priority increments)
+        pairs = {(row[0], row[1]) for row in rows}
+        known: set = set()
+        ordered = list(pairs)
+        for i in range(0, len(ordered), 400):  # one query per chunk, not per link
+            chunk = ordered[i:i + 400]
+            marks = ",".join("(?, ?)" for _ in chunk)
+            flat = [value for pair in chunk for value in pair]
+            known.update(self.conn.execute(
+                f"SELECT src_page_id, dst_page_id FROM links "
+                f"WHERE (src_page_id, dst_page_id) IN ({marks})", flat))
         for row in rows:
             if len(row) == 6:
                 row = (*row, None)  # no anchor text supplied
             src, dst, src_site, dst_site, seen, kind, anchor = row
-            known = self.conn.execute(
-                "SELECT 1 FROM links WHERE src_page_id = ? AND dst_page_id = ?", (src, dst)
-            ).fetchone()
-            if known is None:
-                new_links[dst] = new_links.get(dst, 0) + 1
             params.append((src, dst, src_site, dst_site, seen, kind, anchor, seen))
+        for _, dst in pairs - known:
+            new_links[dst] = new_links.get(dst, 0) + 1
         self.conn.executemany(
             "INSERT INTO links "
             "(src_page_id, dst_page_id, src_site_id, dst_site_id, seen_at, kind, anchor, first_seen) "

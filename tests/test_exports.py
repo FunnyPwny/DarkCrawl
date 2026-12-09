@@ -182,6 +182,12 @@ class TestExports(unittest.TestCase):
         row = next(r for r in rows if len(r) > 2 and r[1] == HOST_A)
         self.assertTrue(row[2].startswith("'="))  # neutralised for spreadsheets
 
+    def test_filter_host_graph_does_not_mutate_its_input(self):
+        G = exporters.build_host_graph(self.db)
+        before = (G.number_of_nodes(), G.number_of_edges())
+        exporters.filter_host_graph(G, min_weight=10 ** 6)  # drops every edge
+        self.assertEqual((G.number_of_nodes(), G.number_of_edges()), before)
+
     def test_host_graph_viz_attributes(self):
         G = exporters.build_host_graph(self.db)
         self.assertIn("size", G.nodes[HOST_A])

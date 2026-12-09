@@ -9,6 +9,7 @@ connection, refreshes it periodically, and requests only slice it in memory.
 """
 import heapq
 import logging
+import sqlite3
 import threading
 import time
 from array import array
@@ -92,7 +93,7 @@ class Snapshot:
         self.categories = [categories.get(d, ("unknown",))[0] for d in self.domains]
         langs = db.host_langs()
         self.langs = [langs.get(d, "") for d in self.domains]
-        clone_of = {}
+        clone_of: dict = {}
         for gid, (_h, _b, members) in enumerate(db.clone_clusters()):
             for domain, _title in members:
                 clone_of.setdefault(domain, (gid, len(members)))
@@ -129,7 +130,7 @@ class Snapshot:
         for e in range(m):
             a, b = self.community[src[e]], self.community[dst[e]]
             if a != b and a >= 0 and b >= 0:
-                key = (a, b) if a < b else (b, a)
+                key: tuple = (a, b) if a < b else (b, a)
                 between[key] = between.get(key, 0) + weight[e]
             elif a == b and a >= 0:
                 sa, sb = self.sub[src[e]], self.sub[dst[e]]
@@ -172,14 +173,15 @@ class Snapshot:
             return []
         # Bounded min-heap while scanning: a big community can have millions of
         # internal edges and materialising them all spikes memory per request.
+        # Weight comes first so a low-weight redirect cannot evict a heavy edge;
+        # the redirect flag is only a tiebreak.
         top: list = []
         for i in chosen:
             for e in range(self.out_start[i], self.out_start[i + 1]):
                 w = self.weight[e]
-                # Redirects are always kept: they are rare and telling.
                 if not (w >= min_weight or self.redirect[e]) or self.dst[e] not in chosen:
                     continue
-                entry = (self.redirect[e], w, i, self.dst[e])
+                entry = (w, self.redirect[e], i, self.dst[e])
                 if len(top) < max_links:
                     heapq.heappush(top, entry)
                 elif entry > top[0]:
@@ -187,7 +189,7 @@ class Snapshot:
         top.sort(reverse=True)
         return [{"source": self.domains[i], "target": self.domains[j], "weight": w,
                  **({"redirect": True} if r else {})}
-                for r, w, i, j in top]
+                for w, r, i, j in top]
 
     def meta(self, **extra) -> dict:
         return {"total_hosts": self.n, "total_links": self.m,
@@ -300,12 +302,10 @@ class Snapshot:
 def db_version(db) -> tuple:
     """Cheap change detector for the graph snapshot.
 
-    PRAGMA data_version is unreliable for WAL readers (it does not bump for
-    other connections' commits), so build a tuple of per-table aggregates
-    instead: MAX(rowid)/MAX(id) is O(1) via the pk index for the huge links and
-    pages tables (the crawler only appends to them), while the small mutable
-    tables (wiki attributes, categories, flags, clusters, captchas) are fully
-    aggregated because they are updated in place."""
+    MAX(rowid)/MAX(id) is O(1) via the pk index for the huge links and pages
+    tables, and catches inserts; in-place updates (page content hash, language,
+    title, frontier state) are caught by the change_counter triggers, with a
+    few small-table aggregates as a fallback for databases that predate it."""
     c = db.conn
     wiki = c.execute(
         "SELECT COUNT(*), MAX(id), COALESCE(SUM(failures), 0), "
@@ -326,7 +326,12 @@ def db_version(db) -> tuple:
         "SELECT COUNT(*), MAX(rowid), COALESCE(SUM(cluster_id), 0), "
         "COALESCE(SUM(length(kind)), 0) FROM host_clusters").fetchone()
     captchas = c.execute("SELECT COUNT(*), MAX(id) FROM captchas").fetchone()
-    return (wiki, pages, links, captchas, categories, flags, clusters)
+    frontier = c.execute("SELECT COALESCE(MAX(fetched_at), 0) FROM frontier").fetchone()
+    try:
+        counter = c.execute("SELECT version FROM change_counter").fetchone()
+    except sqlite3.OperationalError:  # read-only DB predating the counter table
+        counter = None
+    return (wiki, pages, links, captchas, frontier, counter, categories, flags, clusters)
 
 
 class GraphCache:

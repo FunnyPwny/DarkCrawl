@@ -254,6 +254,20 @@ class FrontierStore(StoreBase):
         )
         return cur.rowcount
 
+    def _clear_last_crawled(self, where: str, params: tuple):
+        """A requeued page must not be re-marked done by the recrawl window.
+
+        ``_select_batch`` treats a page whose ``directories.last_crawled`` is
+        recent as already crawled; an explicit --retry-* has to lift that, like
+        requeue_watched_roots/refresh_roots do.
+        """
+        rows = self.conn.execute(
+            f"SELECT p.site_id, p.scheme, p.path FROM frontier f "
+            f"JOIN pages p ON p.id = f.page_id WHERE {where}", params).fetchall()
+        self.conn.executemany(
+            "UPDATE directories SET last_crawled = NULL "
+            "WHERE site_id = ? AND scheme = ? AND path = ?", rows)
+
     def _clear_backoff_for(self, state: str):
         """An explicit retry must also lift host backoff, or pages stay hidden."""
         sites = self.conn.execute(
@@ -270,6 +284,7 @@ class FrontierStore(StoreBase):
     @locked
     def retry_failed(self) -> int:
         self._clear_backoff_for("failed")
+        self._clear_last_crawled("f.state = ?", (STATE_CODES[State.FAILED],))
         cur = self.conn.execute(
             """
             UPDATE frontier SET state = ?, retries = 0, browser_tried = 0, last_error = NULL
@@ -292,6 +307,7 @@ class FrontierStore(StoreBase):
         marks = ",".join("?" * len(errors))
         where = f"f.state = ? AND f.last_error IN ({marks})"
         params = (STATE_CODES[State.FAILED], *errors)
+        self._clear_last_crawled(where, params)
         self.conn.execute(
             f"UPDATE wiki SET failures = 0, next_retry_at = NULL WHERE id IN ("
             f"SELECT DISTINCT p.site_id FROM frontier f JOIN pages p ON p.id = f.page_id "
@@ -321,6 +337,8 @@ class FrontierStore(StoreBase):
                 "UPDATE wiki SET failures = 0, next_retry_at = NULL WHERE id = ?",
                 (site_id,),
             )
+        self._clear_last_crawled("f.state = ? AND f.fetched_at BETWEEN ? AND ?",
+                                 (STATE_CODES[State.FAILED], since, until))
         cur = self.conn.execute(
             """
             UPDATE frontier SET state = ?, retries = 0, browser_tried = 0, last_error = NULL
@@ -460,8 +478,11 @@ class FrontierStore(StoreBase):
                 "duration, tor_instance, tor_transport) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 params,
             )
-        except sqlite3.OperationalError:
-            # Pre-migration database opened by an older process: keep the attempt.
+        except sqlite3.OperationalError as e:
+            # Only a database that predates the telemetry columns may fall back:
+            # a locked or full disk must surface, not be retried narrower.
+            if "no column" not in str(e).lower():
+                raise
             self.conn.execute(
                 "INSERT INTO fetch_attempts (run_id, page_id, at, source, status, error, "
                 "duration) VALUES (?, ?, ?, ?, ?, ?, ?)",

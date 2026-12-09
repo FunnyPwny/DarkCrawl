@@ -8,7 +8,8 @@ as well, so a flagged host cannot show an icon.
 import json
 import time
 
-from .db_schema import StoreBase, locked
+from .codes import State
+from .db_schema import STATE_CODES, StoreBase, locked
 
 FLAGGED = "csam_suspected"
 
@@ -21,7 +22,12 @@ class IconStore(StoreBase):
         """Remember where a host's icon may be (text only; no image is downloaded here)."""
         self.conn.execute(
             "INSERT INTO host_icons (site_id, candidates, status) VALUES (?, ?, 'pending') "
-            "ON CONFLICT(site_id) DO UPDATE SET candidates = excluded.candidates",
+            "ON CONFLICT(site_id) DO UPDATE SET "
+            "candidates = excluded.candidates, "
+            # A recrawled homepage may advertise different icons: queue it again.
+            # Unchanged candidates keep ok/none so a dead icon is not retried forever.
+            "status = CASE WHEN host_icons.candidates IS excluded.candidates "
+            "              THEN host_icons.status ELSE 'pending' END",
             (site_id, json.dumps(list(urls))))
 
     @locked
@@ -33,7 +39,8 @@ class IconStore(StoreBase):
             "SELECT w.id, json_array('http://' || w.domain || '/favicon.ico'), 'pending' "
             "FROM wiki w WHERE NOT EXISTS (SELECT 1 FROM host_icons i WHERE i.site_id = w.id) "
             "AND EXISTS (SELECT 1 FROM pages p JOIN frontier f ON f.page_id = p.id "
-            "            WHERE p.site_id = w.id AND p.path = '/' AND f.state = 1)")
+            "            WHERE p.site_id = w.id AND p.path = '/' AND f.state = ?)",
+            (STATE_CODES[State.DONE],))
         return cur.rowcount
 
     @locked
@@ -51,7 +58,7 @@ class IconStore(StoreBase):
                "JOIN (SELECT p.site_id AS sid, MAX(a.id) AS last FROM fetch_attempts a "
                "      JOIN pages p ON p.id = a.page_id GROUP BY p.site_id) l ON l.sid = i.site_id "
                "JOIN fetch_attempts la ON la.id = l.last AND la.error IS NULL "
-               "WHERE i.status = 'pending' AND COALESCE(c.category, '') != ? "
+               "WHERE i.status IN ('pending', 'excluded') AND COALESCE(c.category, '') != ? "
                + ("AND c.category IS NOT NULL " if cleared_only else "")
                + "ORDER BY w.id")
         params: list = [FLAGGED]

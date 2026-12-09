@@ -63,7 +63,7 @@ class TriageStore(StoreBase):
             "SELECT l.src_site_id, COUNT(DISTINCT l.dst_site_id) FROM links l "
             "WHERE l.src_site_id != l.dst_site_id AND l.dst_site_id NOT IN ("
             "SELECT DISTINCT p.site_id FROM pages p JOIN frontier f ON f.page_id = p.id "
-            "WHERE f.state = 1) GROUP BY l.src_site_id"))
+            "WHERE f.state = ?) GROUP BY l.src_site_id", (STATE_CODES[State.DONE],)))
 
     @locked
     def replace_host_yield(self, rows: list, now: float):

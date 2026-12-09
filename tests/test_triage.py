@@ -75,6 +75,16 @@ class TestCategorize(unittest.TestCase):
         self.assertNotEqual(cats[HOST_B][0], "csam_suspected")
         self.assertEqual(cats[HOST_C][0], "csam_suspected")
 
+    def test_two_csam_anchors_from_one_host_are_one_linker(self):
+        linker = self.host(HOST_A, "Links")
+        second_page = self.host(HOST_A, None, "/other")  # same site, another page
+        target = self.host(HOST_B, "Welcome")
+        self.link(linker, target, "pthc preteen")
+        self.link(second_page, target, "csam underage")
+        self.db.commit()
+        cats = self.result()
+        self.assertNotEqual(cats[HOST_B][0], "csam_suspected")  # one host, not two
+
     def test_neighbour_inference_and_unknown(self):
         hub = self.host(HOST_A, "Hub without keywords")
         for domain in (HOST_B, HOST_C):
@@ -190,6 +200,18 @@ class TestTriage(unittest.TestCase):
         for path, lang in (("/", "en-US"), ("/a", "en"), ("/b", "EN-en"), ("/c", "ru")):
             self.db.set_content(self.db.page_id(sid, "http", path), None, None, lang)
         self.assertEqual(self.db.host_langs(), {HOST_A: "en"})  # merged, root preferred
+
+    def test_oversized_pgp_packet_is_skipped(self):
+        import base64
+
+        from darkcrawl import operators
+        packet = bytes([4]) + b"\x00" * 70000  # v4 key packet too long for a 2-byte length
+        raw = bytes([0xC6, 255]) + len(packet).to_bytes(4, "big") + packet
+        data = base64.b64encode(raw).decode()
+        armored = ("-----BEGIN PGP PUBLIC KEY BLOCK-----\n\n"
+                   + "\n".join(data[i:i + 64] for i in range(0, len(data), 64))
+                   + "\n-----END PGP PUBLIC KEY BLOCK-----")
+        self.assertEqual(operators.pgp_fingerprints(armored), [])  # no OverflowError
 
     def test_identifier_extraction(self):
         import hashlib
@@ -324,6 +346,32 @@ class TestAnalystWatchReports(unittest.TestCase):
         self.assertEqual((market["precision"], market["recall"]), (0.5, 1.0))
         low, high = wilson(5, 10)
         self.assertTrue(0.2 < low < 0.5 < high < 0.8)
+
+    def test_unknown_label_is_not_a_metric_category(self):
+        from darkcrawl.analyst import evaluation_metrics
+        m = evaluation_metrics({"a.onion": "unknown", "b.onion": "market"},
+                               {"a.onion": "market", "b.onion": "market"})
+        self.assertNotIn("unknown", [r["category"] for r in m["per_category"]])
+
+    def test_add_watch_returns_the_current_id(self):
+        from darkcrawl.watch import identifier_matches
+        an = self.analyst()
+        try:
+            first = an.add_watch("host", HOST_A, "one")
+            second = an.add_watch("host", HOST_A, "two")  # upsert, same row
+            self.assertEqual(first, second)
+            self.assertEqual(next(w for w in an.watches() if w["id"] == first)["note"], "two")
+        finally:
+            an.close()
+        # Base58 case carries meaning; e-mail case does not.
+        self.assertFalse(identifier_matches("btc", "1Abc", "1abc"))
+        self.assertTrue(identifier_matches("email", "Shop@X", "shop@x"))
+
+    def test_wallet_amount_tolerates_null_and_junk(self):
+        from darkcrawl.wallets import _amount
+        self.assertEqual(_amount(None), 0)
+        self.assertEqual(_amount("x"), 0)
+        self.assertEqual(_amount(1500), 1500)
 
     def test_watch_alerts(self):
         from darkcrawl.watch import generate_alerts

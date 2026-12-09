@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "darkcrawl-v3"
-version = "3.3.0"
+version = "3.3.1"
 description = "Crawl v3 .onion sites over Tor into SQLite, with graph exports"
 requires-python = ">=3.10"
 dependencies = [

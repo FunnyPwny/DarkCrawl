@@ -66,6 +66,14 @@ def scripthash(address: str) -> str | None:
 MAX_REPLY_BYTES = 1 << 20  # one JSON-RPC line; a broken server must not eat memory
 
 
+def _amount(value) -> int:
+    """A satoshi/height field from an Electrum reply, tolerating nulls and junk."""
+    try:
+        return int(value or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
 class ElectrumClient:
     """Minimal Electrum JSON-RPC client (newline-delimited, plain TCP)."""
 
@@ -147,6 +155,8 @@ def enrich_wallets(db, host: str, port: int, allow_remote: bool = False,
             try:
                 balance = client.call("blockchain.scripthash.get_balance", [sh])
                 history = client.call("blockchain.scripthash.get_history", [sh]) or []
+                if not isinstance(balance, dict) or not isinstance(history, list):
+                    raise ValueError("malformed Electrum reply")
             except (RuntimeError, ValueError) as e:
                 logging.warning("Electrum lookup failed for %s: %s", address, e)
                 failed += 1
@@ -154,9 +164,11 @@ def enrich_wallets(db, host: str, port: int, allow_remote: bool = False,
             except ConnectionError as e:
                 logging.warning("Electrum connection lost: %s", e)
                 break
-            heights = [h["height"] for h in history if h.get("height", 0) > 0]
-            db.set_wallet_info(address, int(balance.get("confirmed", 0)),
-                               int(balance.get("unconfirmed", 0)), len(history),
+            heights = [h["height"] for h in history
+                       if isinstance(h, dict) and isinstance(h.get("height"), int)
+                       and h["height"] > 0]
+            db.set_wallet_info(address, _amount(balance.get("confirmed")),
+                               _amount(balance.get("unconfirmed")), len(history),
                                min(heights) if heights else None,
                                max(heights) if heights else None, time.time())
             done += 1

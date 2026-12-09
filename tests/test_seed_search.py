@@ -144,8 +144,17 @@ class TestSeeder(unittest.TestCase):
         self.assertTrue(all("q=a" not in u and "q=b" not in u for u in calls))
         self.assertEqual(summary[HOST_C]["new"], 1)
         state = json.loads(self.state.read_text(encoding="utf-8"))
-        self.assertEqual(state["pos"][HOST_C][0], len(ALPHABET))  # finished the alphabet
+        self.assertEqual(state["pos"]["full"][HOST_C][0], len(ALPHABET))  # finished the alphabet
         self.assertTrue(state["log"])  # audit log written
+
+    def test_quick_pass_does_not_advance_the_full_cursor(self):
+        self.state.write_text(json.dumps({"pos": {"full": {HOST_C: [2, 1]}}}),
+                              encoding="utf-8")
+        pages = {ENG.query_url(c): results() for c in ALPHABET}
+        self.do_run(pages, full=False, max_pages=1)  # the in-crawl quick pass
+        state = json.loads(self.state.read_text(encoding="utf-8"))
+        self.assertEqual(state["pos"]["full"][HOST_C], [2, 1])  # untouched
+        self.assertIn(HOST_C, state["pos"]["quick"])
 
     def test_engine_error_stops_query_without_hammering(self):
         pages = {ENG.query_url("a"): Exception("captcha")}

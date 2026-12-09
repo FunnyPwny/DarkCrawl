@@ -27,11 +27,21 @@ WEIGHTS = (10.0, 5.0, 1.0, 2.0, 8.0)
 # Same split as FTS5's unicode61 tokenizer: an e-mail "x@proton.me" is three
 # tokens, so "proton" finds it.
 TOKEN = re.compile(r"[^\W_]+", re.UNICODE)
+# A full v3 address, with or without scheme/path: the index stores the label
+# without ".onion", so keep only the 56-character host part.
+ONION_ADDR = re.compile(r"(?:https?://)?\b([a-z2-7]{56})\.onion\b(?:[/?#]\S*)?", re.I)
 
 
 def default_path(db_path) -> Path:
     db_path = Path(db_path)
-    return db_path.with_name(db_path.stem + ".search.sqlite")
+    # The full file name, not its stem: a.sqlite and a.db would collide.
+    current = db_path.with_name(db_path.name + ".search.sqlite")
+    # Older versions used <stem>.search.sqlite: keep using an existing index
+    # instead of silently rebuilding a new one and orphaning the old file.
+    legacy = db_path.with_name(db_path.stem + ".search.sqlite")
+    if not current.exists() and legacy.exists():
+        return legacy
+    return current
 
 
 # Google-dork-style field prefixes mapped to the FTS columns (the index is one
@@ -56,7 +66,9 @@ def fts_query(text: str) -> str:
     by the user is matched literally instead of raising a syntax error.
     """
     pairs: list = []  # (column or None, word)
-    text = text or ""
+    # site:<addr>.onion and pasted http://<addr>.onion/path must search the host,
+    # not the meaningless "onion" token (the domain column omits the suffix).
+    text = ONION_ADDR.sub(r"\1", text or "")
 
     def add(col, raw):
         pairs.extend((col, w) for w in TOKEN.findall(raw))
@@ -108,8 +120,11 @@ def build(db_path, out_path) -> dict:
         def optional(sql):
             try:
                 return src.execute(sql).fetchall()
-            except sqlite3.OperationalError:
-                return []  # table not created yet on an older database
+            except sqlite3.OperationalError as e:
+                message = str(e).lower()
+                if "no such table" in message or "no such column" in message:
+                    return []  # table not created yet on an older database
+                raise  # a locked/busy/IO error must not produce a silently partial index
 
         categories = dict(optional("SELECT site_id, category FROM host_categories"))
         excerpts = dict(optional("SELECT site_id, excerpt FROM host_text"))
@@ -178,8 +193,11 @@ def search(index_path, text: str, category: str = "", limit: int = 50, offset: i
     try:
         where, params = "fts MATCH ?", [query]
         if category:
-            where += " AND d.category IS ?" if category != "unknown" else " AND d.category IS NULL"
-            if category != "unknown":
+            if category == "unknown":
+                # Triage stores the literal 'unknown' for uncategorised hosts.
+                where += " AND (d.category IS NULL OR d.category = 'unknown')"
+            else:
+                where += " AND d.category IS ?"
                 params.append(category)
         total = conn.execute(f"SELECT COUNT(*) FROM fts JOIN docs d ON d.rowid = fts.rowid "
                              f"WHERE {where}", params).fetchone()[0]
@@ -218,26 +236,45 @@ class SearchIndex:
         self.refresh_seconds = refresh_seconds
         self.building = False
         self.error: str | None = None
-        self._wake = threading.Event()
+        self._last_version = None
         self._thread = threading.Thread(target=self._loop, name="search-index", daemon=True)
 
     def start(self):
         self._thread.start()
 
+    def _db_version(self):
+        """Cheap crawl-DB version, or None when it cannot be read (then always build)."""
+        try:
+            from .data import ReadOnlyDatabase
+            from .graph import db_version
+            db = ReadOnlyDatabase(self.db_path)
+            try:
+                return db_version(db)
+            finally:
+                db.close()
+        except Exception:  # the version check is only an optimisation
+            return None
+
     def _loop(self):
         while True:
-            self.building = True
-            try:
-                result = build(self.db_path, self.index_path)
-                self.error = None
-                logging.info("Search index built: %d hosts in %.1fs", result["hosts"], result["seconds"])
-            except Exception as e:  # keep serving the previous index
-                self.error = f"{type(e).__name__}: {e}"
-                logging.exception("Search index build failed")
-            finally:
-                self.building = False
-            self._wake.wait(self.refresh_seconds)
-            self._wake.clear()
+            # GraphCache does the same: skip the expensive rebuild when nothing changed.
+            version = self._db_version()
+            if version is None or version != self._last_version:
+                self.building = True
+                try:
+                    result = build(self.db_path, self.index_path)
+                    self.error = None
+                    # Read the version *after* the build: a write during it must
+                    # make the next pass rebuild, not be assumed included.
+                    self._last_version = self._db_version()
+                    logging.info("Search index built: %d hosts in %.1fs",
+                                 result["hosts"], result["seconds"])
+                except Exception as e:  # keep serving the previous index
+                    self.error = f"{type(e).__name__}: {e}"
+                    logging.exception("Search index build failed")
+                finally:
+                    self.building = False
+            time.sleep(self.refresh_seconds)
 
     @property
     def ready(self) -> bool:

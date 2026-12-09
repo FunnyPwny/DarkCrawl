@@ -16,6 +16,7 @@ import argparse
 import ipaddress
 import json
 import logging
+import socket
 import sys
 import threading
 import time
@@ -59,20 +60,38 @@ GRAPH_MAX_TOP = 20000
 GRAPH_MAX_LINKS = 100000
 
 
+def query_key(path, qs) -> tuple:
+    """Stable cache key from decoded query pairs.
+
+    Joining ``k=v`` into one string collides: ``?q=a%26z%3D1`` and ``?q=a&z=1``
+    both decode to ``q=a&z=1``.
+    """
+    return path, tuple(sorted(qs.items()))
+
+
 class ResponseCache:
-    """Caches encoded JSON bodies per (path, query); one computation per key."""
+    """Caches encoded JSON bodies per key; one computation per key.
+
+    Bounded both by entry count and by total bytes: one graph answer can be
+    tens of megabytes, so an entry cap alone would not bound memory.
+    """
+
+    LOCKS = 64  # fixed stripes: bounded memory, and a lock is never dropped while held
+    MAX_ENTRIES = 512
+    MAX_BYTES = 64 * 1024 * 1024
 
     def __init__(self):
         self._lock = threading.Lock()
         self._entries: dict = {}
-        self._key_locks: dict = {}
+        self._bytes = 0
+        self._locks = [threading.Lock() for _ in range(self.LOCKS)]
 
     def get(self, key, ttl, compute):
         with self._lock:
             hit = self._entries.get(key)
             if hit and time.monotonic() - hit[0] < ttl:
                 return hit[1]
-            key_lock = self._key_locks.setdefault(key, threading.Lock())
+            key_lock = self._locks[hash(key) % self.LOCKS]
         with key_lock:  # concurrent pollers wait for one computation
             with self._lock:
                 hit = self._entries.get(key)
@@ -80,10 +99,15 @@ class ResponseCache:
                     return hit[1]
             value = compute()
             with self._lock:
-                if len(self._entries) > 512:
+                old = self._entries.get(key)
+                if old is not None:
+                    self._bytes -= len(old[1])
+                if (len(self._entries) >= self.MAX_ENTRIES
+                        or self._bytes + len(value) > self.MAX_BYTES):
                     self._entries.clear()
-                    self._key_locks.clear()  # both are bounded together
+                    self._bytes = 0
                 self._entries[key] = (time.monotonic(), value)
+                self._bytes += len(value)
             return value
 
 
@@ -105,6 +129,48 @@ class ExplorerServer(ThreadingHTTPServer):
     graph: GraphCache
     search: SearchIndex
     allowed_hosts: set
+
+
+class ExplorerServerV6(ExplorerServer):
+    """IPv6 variant: http.server's server classes default to AF_INET."""
+    address_family = socket.AF_INET6
+
+
+def _host_header(host: str, port: int) -> str:
+    host = host.lower()
+    if ":" in host and not host.startswith("["):  # a bare IPv6 literal
+        host = f"[{host}]"
+    return f"{host}:{port}"
+
+
+def _local_addresses() -> set:
+    """This machine's own addresses (loopback always included)."""
+    addrs = {"127.0.0.1", "::1"}
+    try:
+        addrs.update(socket.gethostbyname_ex(socket.gethostname())[2])
+    except OSError:
+        pass
+    try:
+        addrs.update(str(info[4][0]) for info in socket.getaddrinfo(socket.gethostname(), None))
+    except OSError:
+        pass
+    return addrs
+
+
+def _allowed_hosts(host: str, port: int) -> set:
+    """Host header values accepted for a server bound to (host, port).
+
+    Literal local addresses only: a hostile DNS name resolving to 127.0.0.1 is
+    still rejected (DNS rebinding), while a wildcard bind can be reached by the
+    machine's real address.
+    """
+    names = ["127.0.0.1", "localhost", "[::1]", host.lower()]
+    if host.lower() in ("", "0.0.0.0", "::", "[::]"):
+        names.extend(_local_addresses())
+    allowed = {_host_header(name, port) for name in names}
+    if port in (80, 443):  # browsers omit the default port
+        allowed |= set(names)
+    return allowed
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -176,7 +242,11 @@ class Handler(BaseHTTPRequestHandler):
         preflight, which this server never answers. So the header is required.
         """
         # Always consume the body first: on a kept-alive connection, unread bytes
-        # would otherwise be parsed as the next request.
+        # would otherwise be parsed as the next request. Only a plain bounded
+        # Content-Length body is supported; anything else closes the connection.
+        if self.headers.get("Transfer-Encoding") or self.headers.get("Content-Length") is None:
+            self.close_connection = True
+            return self.send_json({"error": "unsupported request framing"}, 411)
         try:
             length = int(self.headers.get("Content-Length") or 0)
         except ValueError:
@@ -191,6 +261,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json({"error": "missing X-DarkCrawl header / JSON body"}, 403)
         try:
             body = json.loads(raw or b"{}")
+            if not isinstance(body, dict):
+                return self.send_json({"error": "JSON body must be an object"}, 400)
             path = urlparse(self.path).path
             an = self.analyst()
             try:
@@ -239,9 +311,11 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json({"error": f"{type(e).__name__}: {e}"}, 500)
 
     def handle_analyst_get(self, path, qs):
-        an = self.analyst()
-        db = store.ReadOnlyDatabase(self.server.db_path)
+        an = None
+        db = None
         try:
+            an = self.analyst()
+            db = store.ReadOnlyDatabase(self.server.db_path)
             if path == "/api/eval/next":
                 payload = store.eval_next(db, set(an.labels()))
                 return self.send_json(payload or {"done": True})
@@ -257,8 +331,10 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json({"labels": an.labels()})
             return self.send_json({"error": "not found"}, 404)
         finally:
-            db.close()
-            an.close()
+            if db is not None:
+                db.close()
+            if an is not None:
+                an.close()
 
     # ------------------------------------------------------------- graph
 
@@ -273,7 +349,7 @@ class Handler(BaseHTTPRequestHandler):
         # Slicing a big view (up to 20k hosts / 100k edges) costs seconds, so the
         # encoded body is cached briefly per (snapshot, query); the build time in
         # the key means a rebuilt snapshot never serves stale slices.
-        key = f"g{snap.built_at}:{path}?" + "&".join(f"{k}={v}" for k, v in sorted(qs.items()))
+        key = (snap.built_at, *query_key(path, qs))
         status, body = self.server.responses.get(key, 10,
                                                  lambda: self._graph_compute(snap, path, qs))
         self.send_body(body, "application/json; charset=utf-8", status)
@@ -327,7 +403,7 @@ class Handler(BaseHTTPRequestHandler):
         ttl = API_TTL.get(path)
         if ttl is None:
             return self.send_json({"error": "not found"}, 404)
-        key = path + "?" + "&".join(f"{k}={v}" for k, v in sorted(qs.items()))
+        key = query_key(path, qs)
         status, body = self.server.responses.get(key, ttl, lambda: self.compute(path, qs))
         self.send_body(body, "application/json; charset=utf-8", status)
 
@@ -394,15 +470,19 @@ class Handler(BaseHTTPRequestHandler):
     def handle_report(self, qs):
         from ..report import build_report
         domain = (qs.get("host") or "").strip().lower()
-        db = store.ReadOnlyDatabase(self.server.db_path)
-        an = self.analyst()
+        db = None
+        an = None
         try:
+            db = store.ReadOnlyDatabase(self.server.db_path)
+            an = self.analyst()
             page = build_report(db, domain, qs.get("scope", "host"), an, self.server.db_path)
         except ValueError as e:
             return self.send_json({"error": str(e)}, 404)
         finally:
-            db.close()
-            an.close()
+            if db is not None:
+                db.close()
+            if an is not None:
+                an.close()
         body = page.encode("utf-8")
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -470,20 +550,24 @@ def main(argv=None):
               "to the network. Use 127.0.0.1 unless you really know what you are doing.",
               file=sys.stderr)
 
-    httpd = ExplorerServer((args.host, args.port), Handler)
-    httpd.db_path = db_path
-    httpd.analyst_path = Path(args.analyst_db) if args.analyst_db else analyst_db.default_path(db_path)
-    analyst_db.AnalystDB(httpd.analyst_path).close()  # create the schema once
-    httpd.responses = ResponseCache()
-    httpd.graph = GraphCache(lambda: store.ReadOnlyDatabase(db_path), args.graph_refresh)
-    httpd.allowed_hosts = {f"{h}:{args.port}" for h in
-                           ("127.0.0.1", "localhost", "[::1]", args.host.lower())}
-    if args.port in (80, 443):  # browsers omit the default port from Host
-        httpd.allowed_hosts |= {"127.0.0.1", "localhost", "[::1]", args.host.lower()}
-    httpd.search = SearchIndex(db_path, Path(args.search_index) if args.search_index
-                               else default_search_path(db_path), args.search_refresh)
-    httpd.graph.start()
-    httpd.search.start()
+    server_cls = ExplorerServerV6 if ":" in args.host else ExplorerServer
+    httpd = server_cls((args.host, args.port), Handler)
+    bound_port = httpd.server_address[1]
+    try:
+        httpd.db_path = db_path
+        httpd.analyst_path = (Path(args.analyst_db) if args.analyst_db
+                              else analyst_db.default_path(db_path))
+        analyst_db.AnalystDB(httpd.analyst_path).close()  # create the schema once
+        httpd.responses = ResponseCache()
+        httpd.graph = GraphCache(lambda: store.ReadOnlyDatabase(db_path), args.graph_refresh)
+        httpd.allowed_hosts = _allowed_hosts(args.host, bound_port)
+        httpd.search = SearchIndex(db_path, Path(args.search_index) if args.search_index
+                                   else default_search_path(db_path), args.search_refresh)
+        httpd.graph.start()
+        httpd.search.start()
+    except BaseException:  # never leave the bound socket open on a setup failure
+        httpd.server_close()
+        raise
 
     def _prewarm():
         # Build every memoized lookup (host summary, langs, clusters, series)
@@ -498,7 +582,7 @@ def main(argv=None):
             logging.getLogger(__name__).exception("prewarm failed")
     threading.Thread(target=_prewarm, name="prewarm", daemon=True).start()
 
-    emit("INFO", f"DarkCrawl web explorer (read-only) on http://{args.host}:{args.port}/  "
+    emit("INFO", f"DarkCrawl web explorer (read-only) on http://{args.host}:{bound_port}/  "
           f"[db: {db_path}]", "heading")
     emit("INFO", "Building the graph snapshot in the background; press Ctrl+C to stop.", "dim")
     try:

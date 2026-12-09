@@ -195,7 +195,7 @@ def filter_host_graph(G: nx.DiGraph, top: int = 0, min_weight: int = 1) -> nx.Di
         keep = sorted(G, key=lambda v: G.nodes[v].get("size", 0), reverse=True)[:top]
         G = G.subgraph(keep).copy()
     if min_weight and min_weight > 1:
-        G = G.copy() if nx.is_frozen(G) else G
+        G = G.copy()  # never mutate the caller's graph
         G.remove_edges_from([(u, v) for u, v, w in G.edges(data="weight")
                              if (w or 0) < min_weight])
         G.remove_nodes_from([v for v in list(G) if G.degree(v) == 0])

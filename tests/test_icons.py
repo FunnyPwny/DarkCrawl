@@ -107,6 +107,42 @@ class TestFetchIcon(unittest.TestCase):
         session = FakeSession({url: (200, b"x" * (config.ICON_MAX_BYTES + 10))})
         self.assertIsNone(icons.fetch_icon(session, [url]))
 
+    def test_a_redirect_is_followed_within_the_onion(self):
+        first, second = f"http://{HOST_A}/a.ico", f"http://{HOST_A}/real.png"
+
+        class Redirects:
+            def __init__(self):
+                self.requested = []
+
+            def get(self, url, **kwargs):
+                self.requested.append(url)
+                if url == first:
+                    return FakeResponse(url, 302, {"Location": "/real.png"})
+                return FakeResponse(url, 200, body=png_bytes())
+
+        session = Redirects()
+        found = icons.fetch_icon(session, [first])
+        self.assertEqual(found[1], second)
+        self.assertEqual(session.requested, [first, second])
+
+    def test_a_clearnet_redirect_or_candidate_is_never_requested(self):
+        first = f"http://{HOST_A}/a.ico"
+
+        class Redirects:
+            def __init__(self):
+                self.requested = []
+
+            def get(self, url, **kwargs):
+                self.requested.append(url)
+                return FakeResponse(url, 302, {"Location": "https://clearnet.example/x.png"})
+
+        session = Redirects()
+        self.assertIsNone(icons.fetch_icon(session, [first]))
+        self.assertEqual(session.requested, [first])
+        plain = FakeSession({})
+        self.assertIsNone(icons.fetch_icon(plain, ["https://clearnet.example/x.ico"]))
+        self.assertEqual(plain.requested, [])
+
     def test_candidates_are_capped(self):
         urls = [f"http://{HOST_A}/{i}.ico" for i in range(10)]
         session = FakeSession({})
@@ -148,6 +184,29 @@ class TestIconStorage(unittest.TestCase):
         self.db.commit()
         self.assertIsNone(self.db.icon_png(HOST_B))
         self.assertIsNotNone(self.db.icon_png(HOST_A))
+
+    def test_changed_candidates_requeue_a_host(self):
+        sid = self.sites[HOST_A]
+        self.categorise()
+        self.db.store_icon(sid, png_bytes(), "src", "x", "ok")
+        self.db.commit()
+        self.assertNotIn(HOST_A, {d for _, d, _ in self.db.icon_queue()})
+        # Unchanged candidates keep the ok status: a dead icon is not retried forever.
+        self.db.record_icon_candidates(sid, [f"http://{HOST_A}/favicon.ico"], NOW)
+        self.db.commit()
+        self.assertNotIn(HOST_A, {d for _, d, _ in self.db.icon_queue()})
+        # A recrawl that found different candidates queues the host again.
+        self.db.record_icon_candidates(sid, [f"http://{HOST_A}/new.ico"], NOW)
+        self.db.commit()
+        self.assertIn(HOST_A, {d for _, d, _ in self.db.icon_queue()})
+
+    def test_unflagged_host_is_queued_again(self):
+        self.categorise(**{HOST_B: "csam_suspected"})
+        self.db.store_icon(self.sites[HOST_B], None, None, None, "excluded")
+        self.db.commit()
+        self.assertNotIn(HOST_B, {d for _, d, _ in self.db.icon_queue()})
+        self.categorise()  # triage no longer flags it
+        self.assertIn(HOST_B, {d for _, d, _ in self.db.icon_queue()})
 
     def test_refresh_drops_images_stored_before_a_host_was_flagged(self):
         self.categorise()

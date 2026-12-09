@@ -8,6 +8,8 @@ import unittest
 from pathlib import Path
 from urllib.parse import urlparse
 
+import requests
+
 from darkcrawl import browser, captcha, config, crawler, fetch, parsing
 from darkcrawl.db import Database
 from darkcrawl.fetch import LightResult, needs_browser
@@ -119,6 +121,16 @@ class TestUrls(unittest.TestCase):
             once = cp(path)
             self.assertEqual(cp(once), once)           # idempotent
 
+    def test_canonical_path_is_idempotent_for_params_and_controls(self):
+        def cp(p):
+            return canonical_path(urlparse(f"http://{HOST_A}{p}"))
+
+        self.assertEqual(cp("/a;b"), "/a;b")  # params folded back, not lost
+        for path in ("/a;b", "/a%3Bb", "/x%0Ay", "/x%09y", "/x%0Dy",
+                     "/caf%C3%A9%20x", "/a%2525"):
+            once = cp(path)
+            self.assertEqual(cp(once), once, path)
+
     def test_path_pattern(self):
         self.assertEqual(path_pattern("/page/12345?x=1"), "/page/{id}")
         self.assertEqual(path_pattern("/item/DEADBEEFDEADBEEFDEADBEEF"), "/item/{id}")
@@ -136,6 +148,17 @@ class TestUrls(unittest.TestCase):
         self.assertEqual(path_pattern("/files/sha256sums"), "/files/sha256sums")
         self.assertEqual(path_pattern("/Download"), "/Download")
         self.assertEqual(path_pattern("/v2/setup"), "/v2/setup")
+
+    def test_only_the_schemes_own_default_port_is_accepted(self):
+        self.assertEqual(parse_seed(f"http://{HOST_A}:80/x"), (HOST_A, "http", "/x"))
+        self.assertEqual(parse_seed(f"https://{HOST_A}:443/x"), (HOST_A, "https", "/x"))
+        for url in (f"http://{HOST_A}:443/x", f"https://{HOST_A}:80/x"):
+            with self.assertRaises(ValueError):
+                parse_seed(url)
+        # A page link with the wrong default port is dropped, not silently re-routed.
+        from darkcrawl.parsing import _canonical_onion_url
+        self.assertIsNone(_canonical_onion_url(f"http://{HOST_B}:443/x"))
+        self.assertEqual(_canonical_onion_url(f"http://{HOST_B}:80/x"), f"http://{HOST_B}/x")
 
     def test_parse_seed_validation(self):
         self.assertEqual(parse_seed(f"https://{HOST_A}/x?b=2&a=1"),
@@ -207,6 +230,10 @@ class TestParsing(unittest.TestCase):
         )
         _, title, _ = parsing.parse_page_links(html, f"http://{HOST_A}/")
         self.assertEqual(title, "CIA")
+        # An SVG title before the document title must not claim it.
+        _, title, _ = parsing.parse_page_links(
+            "<svg><title>Icon</title></svg><title>Real</title>", f"http://{HOST_A}/")
+        self.assertEqual(title, "Real")
 
     def test_dom_and_frame_extraction(self):
         links, _ = parsing.extract_dom_links(FakeDriver(), f"http://{HOST_A}/")
@@ -285,6 +312,13 @@ class TestFetch(unittest.TestCase):
         self.assertEqual(session.requested, [start, hop])  # clearnet never contacted
         self.assertEqual([r[1] for r in result.responses], [302, 301])
 
+    def test_redirect_to_a_wrong_default_port_is_not_requested(self):
+        start, hop = f"http://{HOST_A}/", f"http://{HOST_A}:443/x"
+        session = FakeSession({start: FakeResponse(start, 302, {"Location": hop})})
+        result = fetch.fetch_light(session, start)
+        self.assertTrue(result.blocked)
+        self.assertEqual(session.requested, [start])  # :443 on http is a different service
+
     def test_onion_redirect_is_followed(self):
         start, final = f"http://{HOST_A}/", f"http://{HOST_B}/home"
         session = FakeSession({
@@ -296,6 +330,23 @@ class TestFetch(unittest.TestCase):
         self.assertIsNone(result.error)
         self.assertEqual(result.final_url, final)
         self.assertIn("<title>ok</title>", result.html)
+
+    def test_redirect_then_failure_reports_the_last_url(self):
+        first, second = f"http://{HOST_A}/a", f"http://{HOST_A}/b"
+
+        class Flaky:
+            def __init__(self):
+                self.urls = []
+
+            def get(self, url, **kwargs):
+                self.urls.append(url)
+                if len(self.urls) == 1:
+                    return FakeResponse(url, 302, {"Location": second})
+                raise requests.exceptions.ConnectionError("boom")
+
+        result = fetch.fetch_light(Flaky(), first)
+        self.assertEqual(result.error, "ConnectionError")
+        self.assertEqual(result.final_url, second)  # not the original URL
 
     def test_redirect_loop_stops(self):
         url = f"http://{HOST_A}/loop"

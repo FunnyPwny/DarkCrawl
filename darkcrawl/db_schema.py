@@ -1,6 +1,5 @@
 """Schema, state codes and the write-lock decorator shared by the database mixins."""
 import functools
-import logging
 import re
 import sqlite3
 from typing import Any
@@ -206,7 +205,16 @@ DROP INDEX IF EXISTS idx_pages_site;
 CREATE INDEX IF NOT EXISTS idx_directories_crawled ON directories(last_crawled);
 CREATE INDEX IF NOT EXISTS idx_attempts_run ON fetch_attempts(run_id);
 CREATE INDEX IF NOT EXISTS idx_attempts_at ON fetch_attempts(at);
+-- The icon queue asks for the latest attempt per site: this makes it cheap.
+CREATE INDEX IF NOT EXISTS idx_attempts_page ON fetch_attempts(page_id, id);
 CREATE INDEX IF NOT EXISTS idx_frontier_fetched ON frontier(fetched_at);
+-- A cheap "something changed" counter for the explorer graph. pages and wiki
+-- are updated in place (content hash, language, title), which MAX(id) cannot see.
+CREATE TABLE IF NOT EXISTS change_counter (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    version INTEGER NOT NULL DEFAULT 0
+);
+INSERT OR IGNORE INTO change_counter (id, version) VALUES (1, 0);
 CREATE TRIGGER IF NOT EXISTS trg_frontier_done_count
 AFTER UPDATE OF state ON frontier
 WHEN NEW.state <> OLD.state
@@ -215,6 +223,17 @@ BEGIN
         + (CASE WHEN NEW.state = {STATE_CODES['done']} THEN 1 ELSE 0 END)
         - (CASE WHEN OLD.state = {STATE_CODES['done']} THEN 1 ELSE 0 END))
     WHERE id = (SELECT site_id FROM pages WHERE id = NEW.page_id);
+    UPDATE change_counter SET version = version + 1 WHERE id = 1;
+END;
+CREATE TRIGGER IF NOT EXISTS trg_change_pages
+AFTER UPDATE OF content_hash, content_bytes, lang ON pages
+BEGIN
+    UPDATE change_counter SET version = version + 1 WHERE id = 1;
+END;
+CREATE TRIGGER IF NOT EXISTS trg_change_wiki_title
+AFTER UPDATE OF title ON wiki
+BEGIN
+    UPDATE change_counter SET version = version + 1 WHERE id = 1;
 END;
 """
 
@@ -253,17 +272,54 @@ def ensure_attempt_columns(conn: sqlite3.Connection) -> None:
     and idempotent; a read-only connection never reaches this function.
     """
     columns = {row[1] for row in conn.execute("PRAGMA table_info(fetch_attempts)")}
-    changed = False
     for name in ("tor_instance", "tor_transport"):
         if name not in columns:
+            conn.execute(f"ALTER TABLE fetch_attempts ADD COLUMN {name} TEXT")
+
+
+# Ordered migrations for databases created by an older SCHEMA. ``SCHEMA`` uses
+# CREATE ... IF NOT EXISTS, so new columns never appear by re-running it:
+# ``PRAGMA user_version`` records how far a database has been migrated.
+# Append (next version, callable(conn)) here whenever a column changes.
+MIGRATIONS = (
+    (1, ensure_attempt_columns),
+)
+SCHEMA_VERSION = MIGRATIONS[-1][0]
+
+
+def migrate(conn: sqlite3.Connection) -> int:
+    """Apply pending migrations; return the resulting user_version.
+
+    Each migration runs once and the version is stamped in the same
+    transaction. A fresh database runs them all (they are idempotent).
+    The write lock is probed with a zero busy timeout: opening a database for
+    a read-only request must not wait behind a running crawl.
+    """
+    version = conn.execute("PRAGMA user_version").fetchone()[0]
+    previous_timeout = conn.execute("PRAGMA busy_timeout").fetchone()[0]
+    conn.execute("PRAGMA busy_timeout = 0")
+    try:
+        for target, migration in MIGRATIONS:
+            if version >= target:
+                continue
+            # sqlite3's implicit transaction does not cover DDL: without an explicit
+            # BEGIN, a failed migration would leave its ALTERs committed.
+            own_transaction = not conn.in_transaction
+            if own_transaction:
+                conn.execute("BEGIN IMMEDIATE")
             try:
-                conn.execute(f"ALTER TABLE fetch_attempts ADD COLUMN {name} TEXT")
-                changed = True
-            except sqlite3.OperationalError as e:
-                # Best effort: telemetry is optional and the crawl must start.
-                logging.debug("Could not add fetch_attempts.%s: %s", name, e)
-    if changed:
-        conn.commit()
+                migration(conn)
+                conn.execute(f"PRAGMA user_version = {int(target)}")  # PRAGMA takes no binding
+                if own_transaction:
+                    conn.commit()
+            except BaseException:
+                if own_transaction:
+                    conn.rollback()
+                raise
+            version = target
+    finally:
+        conn.execute(f"PRAGMA busy_timeout = {int(previous_timeout)}")
+    return version
 
 
 def locked(fn):
@@ -280,6 +336,8 @@ class StoreBase:
 
     conn: sqlite3.Connection
     lock: Any  # a threading.RLock created by Database
+    # Provided by a sibling mixin of Database; mypy only sees this class.
+    host_edge_count: Any
 
     def _optional(self, sql: str, params=()) -> list:
         """Query a triage table that a read-only DB may predate (then: no rows).

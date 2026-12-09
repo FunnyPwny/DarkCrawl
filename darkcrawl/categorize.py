@@ -279,14 +279,14 @@ def _clean(text: str) -> str:
 
 class _Scorer:
     def __init__(self):
-        self.score = Counter()
+        self.score: dict = defaultdict(float)
         self.terms = defaultdict(Counter)  # category -> term -> contribution
         self.own_csam = False              # CSAM wording in the host's own text
         self.csam_linkers = 0              # linking hosts using CSAM wording (approx.)
 
     def add(self, text: str, weight: float, cap: int):
         """Text the host itself publishes (title, excerpt, paths)."""
-        seen = Counter()
+        seen: Counter = Counter()
         for cat, term in _matches(text):
             if seen[(cat, term)] < cap:
                 seen[(cat, term)] += 1
@@ -311,26 +311,34 @@ def _keyword_scores(db, sites) -> tuple[dict, dict]:
         if sid in scorers:
             scorers[sid].add(_clean(excerpt), EXCERPT_WEIGHT, 2)
 
-    anchor_hits = defaultdict(Counter)  # site -> (cat, term) -> weight so far
-    for dst, anchor, hosts in conn.execute(
-            "SELECT dst_site_id, anchor, COUNT(DISTINCT src_site_id) FROM links "
-            "WHERE anchor IS NOT NULL AND anchor != '' AND src_site_id != dst_site_id "
-            "GROUP BY dst_site_id, anchor"):
+    anchor_hits: dict = defaultdict(Counter)  # site -> (category, term) -> weight so far
+    anchor_hosts: dict = Counter()             # (dst, anchor text) -> distinct linking hosts
+    anchor_found: dict = {}             # (dst, anchor text) -> matched (category, term)
+    csam_sources = defaultdict(set)      # dst -> distinct hosts linking it with CSAM wording
+    for dst, anchor, src in conn.execute(
+            "SELECT DISTINCT dst_site_id, anchor, src_site_id FROM links "
+            "WHERE anchor IS NOT NULL AND anchor != '' AND src_site_id != dst_site_id"):
         text = _clean(anchor).strip()
         if dst not in scorers or not text or text in GENERIC_ANCHORS:
             continue
+        key = (dst, text)
+        anchor_hosts[key] += 1  # rows are DISTINCT (dst, anchor, src)
+        found = set(_matches(text))
+        anchor_found.setdefault(key, found)
+        if any(cat == "csam_suspected" for cat, _ in found):
+            csam_sources[dst].add(src)  # count hosts, not (host, anchor) pairs
+    for (dst, text), hosts in anchor_hosts.items():
         weight = ANCHOR_WEIGHT * min(hosts, 3)
         hits = anchor_hits[dst]
-        found = set(_matches(text))
-        if any(cat == "csam_suspected" for cat, _ in found):
-            scorers[dst].csam_linkers += hosts
-        for cat, term in found:
+        for cat, term in anchor_found[(dst, text)]:
             if hits[(cat, term)] < 3 * ANCHOR_WEIGHT * 2:  # one term cannot dominate
                 hits[(cat, term)] += weight
                 scorers[dst].score[cat] += weight
                 scorers[dst].terms[cat][term] += weight
+    for dst, sources in csam_sources.items():
+        scorers[dst].csam_linkers = len(sources)
 
-    path_terms = defaultdict(set)
+    path_terms: dict = defaultdict(set)
     for sid, path in conn.execute("SELECT site_id, path FROM pages"):
         if sid in scorers and len(path_terms[sid]) < 200:
             path_terms[sid].add(" ".join(PATH_SPLIT_RE.split(path.lower())))
@@ -341,8 +349,8 @@ def _keyword_scores(db, sites) -> tuple[dict, dict]:
 
 def _link_neighbours(conn, scorers) -> dict:
     """Neighbour weights from the host graph; long link lists score their own category."""
-    neighbours = defaultdict(Counter)
-    out_hosts = Counter()
+    neighbours: dict = defaultdict(Counter)
+    out_hosts: Counter = Counter()
     for src, dst, n in conn.execute(
             "SELECT src_site_id, dst_site_id, COUNT(*) FROM links "
             "WHERE src_site_id != dst_site_id GROUP BY src_site_id, dst_site_id"):
@@ -363,11 +371,13 @@ def _decide_by_rules(scorers) -> dict:
     for sid, sc in scorers.items():
         if (sc.score.get("csam_suspected", 0) >= CSAM_MIN_SCORE
                 and (sc.own_csam or sc.csam_linkers >= CSAM_MIN_LINKERS)):
-            others = [c for c, _ in sc.score.most_common() if c != "csam_suspected"]
+            others = [c for c, _ in sorted(sc.score.items(), key=lambda kv: -kv[1])
+                      if c != "csam_suspected"]
             decided[sid] = ("csam_suspected", 1.0, "rules", others[0] if others else None,
                             sc.terms["csam_suspected"])
             continue
-        ranked = [(c, s) for c, s in sc.score.most_common() if c != "csam_suspected"]
+        ranked = [(c, s) for c, s in sorted(sc.score.items(), key=lambda kv: -kv[1])
+                  if c != "csam_suspected"]
         if not ranked or ranked[0][1] < MIN_SCORE:
             continue
         best, top = ranked[0]
@@ -405,7 +415,7 @@ def _apply_redirects(db, sites, texts, decided) -> tuple[dict, dict]:
     return redirectors, domain_of
 
 
-def _apply_mirror_families(db, sites, texts, decided) -> tuple[dict, list, dict]:
+def _apply_mirror_families(db, sites, texts, decided) -> tuple[dict, set, dict]:
     """Mirror families are the same site: unlabelled members take the family's majority
     label, including the CSAM flag (same content, not a guess from neighbours).
     Returns (family_of, near_pairs, families)."""
@@ -437,7 +447,8 @@ def _infer_by_neighbours(sites, decided, neighbours) -> None:
     for sid, _d, _t in sites:
         if sid in decided:
             continue
-        votes, voters = Counter(), 0
+        votes: Counter = Counter()
+        voters = 0
         for other, w in neighbours.get(sid, {}).items():
             cat = decided.get(other, (None,))[0]
             if cat and cat not in NON_VOTING:

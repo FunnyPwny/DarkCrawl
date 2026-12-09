@@ -1,4 +1,5 @@
 """Connection, schema setup, sites, host health and page bookkeeping."""
+import logging
 import sqlite3
 import threading
 
@@ -6,8 +7,8 @@ from .db_schema import (
     SCHEMA,
     SCHEME_CODES,
     StoreBase,
-    ensure_attempt_columns,
     locked,
+    migrate,
     schema_complete,
 )
 
@@ -32,7 +33,12 @@ class CoreStore(StoreBase):
         if not schema_complete(self.conn):
             self.conn.executescript(SCHEMA)
             self.conn.commit()
-        ensure_attempt_columns(self.conn)
+        try:
+            migrate(self.conn)
+        except sqlite3.OperationalError as e:
+            # A running crawl holds the write lock, or the file is read-only:
+            # read-only requests (--stats, exports) must still open.
+            logging.debug("Schema migration deferred: %s", e)
         self.conn.execute("PRAGMA foreign_keys=ON")
         # Interrupted pages are requeued by crawl(), not here.
         self.site_cache: dict = {}  # domain -> wiki.id, avoids repeat upserts

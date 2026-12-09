@@ -549,7 +549,8 @@ class Crawl:
         stale = now - self.cache["at"] > config.CANDIDATE_TTL
         if (stale or not self.cache["rows"]) and now - self.cache["empty_at"] > config.CANDIDATE_EMPTY_RETRY:
             self._refill_candidates()
-        chosen, keep = [], []
+        chosen: list = []
+        keep: list = []
         chosen_hosts = set(exclude_hosts)
         for row in self.cache["rows"]:
             fid, scheme, host, path, depth = row
@@ -559,7 +560,6 @@ class Crawl:
                     or (self.host_cooldown and now - self.picked_at.get(host, 0) < self.host_cooldown)):
                 keep.append(row)
                 continue
-            chosen_hosts.add(host)
             if self.max_per_host and self.fetched_per_host[host] >= self.max_per_host:
                 self.db.set_state(fid, State.SKIPPED)
                 continue
@@ -567,6 +567,8 @@ class Crawl:
             if last is not None and now - last < self.recrawl_after:
                 self.db.set_state(fid, State.DONE)
                 continue
+            # Only a page we actually hand out claims the host for this batch.
+            chosen_hosts.add(host)
             self.db.set_state(fid, State.RUNNING)
             self.db.touch_site(host, now)
             self.picked_at[host] = now
@@ -989,7 +991,7 @@ class Crawl:
                 return {"kind": "tor_down", "reason": reason, "duration": duration}
             return {"kind": "error", "reason": reason, "duration": duration}
         try:
-            responses = []
+            responses: list = []
             if self.detect_captchas:
                 wait_for_js_challenge(d, page, responses=responses)
             current_url, title = d.current_url, d.title
@@ -1040,7 +1042,7 @@ class Crawl:
                 take_reload_request(driver)  # drop a stale reload flag from an earlier page
             try:
                 if stop_event.is_set():
-                    out = {"kind": "stopped"}
+                    out: dict = {"kind": "stopped"}
                 elif self.bstate["fatal"]:
                     out = {"kind": "fatal"}  # no restart attempts once the browser is gone
                 else:
@@ -1205,7 +1207,19 @@ class Crawl:
             if light.blocked:
                 return self._mark_failed(item, "skipped", "off-onion")
             tried = self.db.browser_tried(fid)
-            if not self.light_only and needs_browser(light, len(fetched.links), browser_tried=tried):
+            if challenge is not None:
+                if not self.light_only and challenge.browser_can_clear and not tried:
+                    # Always escalate a challenge the browser could clear: storing
+                    # the interstitial as a real page would lose the content.
+                    progress(Tag.BROWSER, page, f"{challenge.kind} challenge",
+                             level=logging.DEBUG)
+                else:
+                    # Already tried in the browser (or cannot clear it): never index it.
+                    self._fail_captcha(host)
+                    progress(Tag.CAPTCHA, page, f"{challenge.kind}:blocked")
+                    return "done"
+            elif not self.light_only and needs_browser(light, len(fetched.links),
+                                                       browser_tried=tried):
                 reason = light.error or ("truncated HTML" if light.truncated else "no static links")
                 progress(Tag.BROWSER, page, reason, level=logging.DEBUG)
             elif light.error:

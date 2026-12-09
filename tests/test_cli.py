@@ -49,6 +49,16 @@ class TestSettingsFile(unittest.TestCase):
         config.load_overrides(self.write("COMMIT_SECONDS = 5\n"))
         self.assertIs(type(config.COMMIT_SECONDS), float)
 
+    def test_socks_port_override_updates_the_derived_urls(self):
+        saved = (config.TOR_SOCKS_PORT, config.TOR_PROXY, config.TOR_SOCKS_URL)
+        try:
+            config.load_overrides(self.write("TOR_SOCKS_PORT = 9150\n"))
+            self.assertEqual(config.TOR_SOCKS_PORT, 9150)
+            self.assertEqual(config.TOR_PROXY, "socks5://127.0.0.1:9150")
+            self.assertEqual(config.TOR_SOCKS_URL, "socks5h://127.0.0.1:9150")
+        finally:
+            config.TOR_SOCKS_PORT, config.TOR_PROXY, config.TOR_SOCKS_URL = saved
+
     def test_invalid_files_are_refused_without_partial_changes(self):
         before = config.LIGHT_TIMEOUT
         for text in ("LIGHT_TIMEOUT = 9\nTOR_PROXY = 'x'\n",   # not a tunable

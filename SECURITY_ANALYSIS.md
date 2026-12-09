@@ -342,6 +342,7 @@ makes it lose pending work.
 | Network | All light traffic through `socks5h` Tor proxy | `fetch.make_session` |
 | Network | No environment proxies used | `fetch.make_session` (`trust_env=False`) |
 | Network | Clearnet redirects never contacted | `fetch.fetch_light` |
+| Network | Onion URLs require a v3 host and the scheme's own default port (links and redirects) | `urls.is_crawlable_url`, `parsing._canonical_onion_url` |
 | Network | Connect / read / total timeouts | `config.LIGHT_*` |
 | Browser | Proxy-only egress, no local DNS, no loopback bypass | `browser.make_driver` |
 | Browser | Off-onion main document refused | `crawler._browser_fetch` |
@@ -358,6 +359,7 @@ makes it lose pending work.
 | Crawl | Body cap after decompression, total deadline | `fetch.fetch_light`, `MAX_BODY_BYTES`, `LIGHT_DEADLINE` |
 | Crawl | Records metadata, not content | `crawler.store_page`, `db.set_content` |
 | Output | Terminal-control characters removed | `console.clean_text` |
+| Output | Spreadsheet formula prefixes neutralised in CSV exports | `exporters.tables._cell` |
 | Explorer | Host allowlist (DNS rebinding) | `web/server.py` `host_allowed` |
 | Explorer | Custom-header requirement for writes (CSRF) | `web/server.py` `do_POST` |
 | Explorer | Strict CSP, escaping, read-only DB | `web/server.py`, `web/static/app.js`, `web/data.py` |

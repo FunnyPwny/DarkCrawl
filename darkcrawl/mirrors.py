@@ -117,7 +117,7 @@ def normalize_title(title: str | None) -> str | None:
     """
     words = WORD_RE.findall((title or "").lower())
     text = " ".join(words)
-    if (len(text) < 6 or len(words) < 2 and len(text) < 10 or text in GENERIC_TITLES
+    if (len(text) < 6 or (len(words) < 2 and len(text) < 10) or text in GENERIC_TITLES
             or ERROR_TITLE_RE.search(text)):
         return None
     core = sorted({w for w in words if w not in DECORATION and not w.isdigit()})

@@ -7,6 +7,11 @@ lives in `db_schema.py`; the queries are split across `db_core.py`,
 
 This is a private, single-user database.
 
+Schema changes are applied on open with `PRAGMA user_version` migrations
+(`MIGRATIONS` in `db_schema.py`): an older database is upgraded in place, and
+the upgrade is deferred (read-only access continues) when another process holds
+the write lock or the file is read-only.
+
 ## Contents
 
 - [Shape at a glance](#shape-at-a-glance) · [Enumerations](#enumerations) · [Tables](#tables)
@@ -166,6 +171,17 @@ Read-only commands (`--stats`, exports) do not create a run row.
 | `duration` | REAL | Elapsed seconds for this tier. |
 | `tor_instance` | TEXT | Managed Tor instance label (NULL for the external daemon). Added by an in-place migration on older databases. |
 | `tor_transport` | TEXT | Bridge transport used (`obfs4`, `snowflake`, `meek_lite`, `webtunnel`, `direct`). |
+
+Indexed by `(run_id)`, `(at)`, and `(page_id, id)` (the last serves the icon
+queue's "latest attempt per site" lookup).
+
+### `change_counter` — explorer graph change detector
+
+One row (`id = 1`, `version`). Triggers bump it when `pages` content metadata or
+language changes, when a `wiki` title changes, and on every `frontier` state
+transition (the same trigger keeps `wiki.done_count`). The read-only explorer
+compares it with cheap `MAX(id)`/`MAX(rowid)` values to decide whether to rebuild
+its graph snapshot; on a database that predates the table it simply falls back.
 
 ### `path_patterns` — templated path caps
 
@@ -354,9 +370,11 @@ explorer may write here — and only here.
 | `idx_attempts_run (run_id)` | Attempts per run. |
 | `idx_host_categories_category (category)` | Hosts per category (explorer filter). |
 | `idx_attempts_at (at)` | Time-window scans of attempt history (web timeline, outage recovery). |
+| `idx_attempts_page (page_id, id)` | Latest attempt per site (icon queue, health). |
 | `idx_frontier_fetched (fetched_at)` | Time-window scans of the frontier (scoped retry, stale detection). |
 | `idx_captchas_page (page_id)` | Challenge history per page. |
-| `trg_frontier_done_count` | Keeps `wiki.done_count` in sync with every `frontier.state` change. |
+| `trg_frontier_done_count` | Keeps `wiki.done_count` in sync with every `frontier.state` change, and bumps `change_counter`. |
+| `trg_change_pages`, `trg_change_wiki_title` | Bump `change_counter` on in-place page content/language or title updates. |
 
 `done_count` is a denormalised counter, so bulk state updates are safe: SQLite
 fires the trigger once per affected row. If you edit state with triggers

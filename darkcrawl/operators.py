@@ -142,6 +142,8 @@ def pgp_fingerprints(armored: str) -> list:
             continue
         version = packet[0]
         if version == 4:
+            if len(packet) > 0xFFFF:
+                continue  # a 2-byte length cannot describe it: malformed/hostile packet
             fpr = hashlib.sha1(b"\x99" + len(packet).to_bytes(2, "big") + packet).hexdigest()
         elif version in (5, 6):
             prefix = b"\x9a" if version == 5 else b"\x9b"

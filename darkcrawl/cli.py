@@ -113,8 +113,8 @@ def parse_args(argv: list | None = None):
     parser.add_argument("--max-hours", type=float, default=0,
                         help="Stop after this many hours (0 = no time limit).")
     parser.add_argument("--max-per-host", type=int, default=config.MAX_PER_HOST,
-                        help=f"Max pages fetched per host (0 = no limit, "
-                             f"default {config.MAX_PER_HOST}).")
+                        help=f"Max pages stored per host (0 = no limit, "
+                             f"default {config.MAX_PER_HOST}). Failures are not counted.")
     parser.add_argument("--max-depth", type=int, default=config.MAX_DEPTH,
                         help=f"Max link depth (0 = unlimited, default {config.MAX_DEPTH}).")
     parser.add_argument("--max-per-pattern", type=int, default=config.MAX_PER_PATTERN,
@@ -540,10 +540,14 @@ def _print_triage(summary: dict) -> None:
 
 
 def _compact(args) -> int:
+    import sqlite3
+
     from .maintenance import compact
     try:
         report = compact(args.path, apply=args.apply)
-    except (OSError, RuntimeError) as e:
+    except (OSError, RuntimeError, sqlite3.Error) as e:
+        # VACUUM can fail with a locked database even when no writer is active
+        # (a reader holds the WAL); report it instead of a traceback.
         logging.error("Compaction stopped: %s", e)
         return 1
     plan = report["plan"]

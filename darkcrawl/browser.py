@@ -138,7 +138,7 @@ def drain_network_log(driver) -> list:
             responses.append((response.get("url"), response.get("status"), params.get("type")))
     for request_id, header in cookie_headers:
         url = request_urls.get(request_id)
-        if onion_http(url) and rescue_secure_cookies(driver, url, header):
+        if url and onion_http(url) and rescue_secure_cookies(driver, url, header):
             status = statuses.get(request_id) or 0
             if 300 <= status < 400:
                 # Chrome followed this redirect before the cookies it sets could be

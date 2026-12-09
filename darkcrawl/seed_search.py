@@ -174,11 +174,22 @@ def run_seeder(db, session, engines: list[Engine], *, terms: list | None = None,
     early when a page yields zero new onions or ``max_new`` new hosts are reached.
     Result pages are fetched light-only and never stored. Returns a per-engine summary.
     """
+    if not engines:
+        return {}
     max_pages = max_pages or config.SEED_MAX_PAGES
     max_new = max_new or config.SEED_MAX_NEW
     stop = stop or time.sleep
     state = load_state(state_path) if state_path else {}
-    pos = state.setdefault("pos", {})
+    # The in-crawl quick pass and a full alphabet run must not share a cursor:
+    # the quick pass stops after one page and would otherwise advance the full
+    # run past the rest of the letter it was on.
+    mode = "quick" if (not full and max_pages <= 1) else "full"
+    pos_by_mode = state.setdefault("pos", {})
+    if any(isinstance(v, list) for v in pos_by_mode.values()):
+        legacy = {k: v for k, v in pos_by_mode.items() if isinstance(v, list)}
+        pos_by_mode.clear()  # a pre-mode cursor belonged to the full pass
+        pos_by_mode["full"] = legacy
+    pos = pos_by_mode.setdefault(mode, {})
     log = state.setdefault("log", [])
     cooldowns = state.setdefault("cooldown", {})  # engine domain -> unix time until which it rests
     now = time.time()
@@ -209,7 +220,13 @@ def run_seeder(db, session, engines: list[Engine], *, terms: list | None = None,
             q = queries[qi]
             page = start_page if qi == start_qi else 1
             start_page = 1
+            stopped = False
             if stop(delay):
+                # Keep the exact query/page so the next run resumes here.
+                if not terms:
+                    pos[eng.domain] = [qi, page]
+                if state_path:
+                    save_state(state_path, state)
                 break
             while page <= max_pages:
                 # page 1 is the plain query URL; deeper pages use the page template
@@ -280,10 +297,18 @@ def run_seeder(db, session, engines: list[Engine], *, terms: list | None = None,
                 page += 1
                 logging.debug("seed: %s %r page %d ok", eng.name, q, page)
                 if stop(delay):
+                    if not terms:
+                        pos[eng.domain] = [qi, page]  # next run starts at this page
+                    if state_path:
+                        save_state(state_path, state)
+                    stopped = True
                     break
             logging.info("seed: %s query %r done: %d new host(s) so far, %d error(s)",
                          eng.name, q, stats["new"], stats["errors"])
-            pos[eng.domain] = [qi + 1, 1]
+            if stopped:
+                break  # state already saved at the exact page
+            if not terms:
+                pos[eng.domain] = [qi + 1, 1]
             if state_path:
                 save_state(state_path, state)
             if eng.domain in cooldowns:

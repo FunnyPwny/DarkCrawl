@@ -2,6 +2,7 @@
 import base64
 import hashlib
 import re
+import unicodedata
 from urllib.parse import parse_qsl, unquote, urlencode, urlparse
 
 ONION_RE = re.compile(r"\b[a-z2-7]{56}\.onion\b", re.IGNORECASE)
@@ -17,9 +18,24 @@ RESERVED_ESCAPE_RE = re.compile(r"(%(?:2[fF]|3[fF]|23|25))")
 
 
 def _unquote_path(path: str) -> str:
-    """Percent-decode a path except reserved escapes (idempotent)."""
+    """Percent-decode a path, keeping reserved escapes and re-encoding controls.
+
+    Decoding is idempotent: ``%2F``-style reserved escapes stay as they are, and
+    decoded C0/C1/format characters (``%0A``, ``%09``…) are percent-encoded again
+    because ``urlparse`` would strip or reinterpret them on the next pass.
+    """
     parts = RESERVED_ESCAPE_RE.split(path)
-    return "".join(part.upper() if i % 2 else unquote(part) for i, part in enumerate(parts))
+    out = []
+    for i, part in enumerate(parts):
+        if i % 2:
+            out.append(part.upper())  # reserved escape: keep %XX
+            continue
+        decoded = unquote(part)
+        out.append("".join(
+            ch if unicodedata.category(ch)[0] != "C"
+            else "".join(f"%{b:02X}" for b in ch.encode("utf-8"))
+            for ch in decoded))
+    return "".join(out)
 
 
 def is_v3_onion(host: str) -> bool:
@@ -37,9 +53,34 @@ def is_v3_onion(host: str) -> bool:
     return version == 3 and checksum == expected
 
 
+def is_crawlable_url(url: str) -> bool:
+    """True for an http(s) v3 onion URL on its scheme's default port.
+
+    The same rule the link parser applies: a redirect target must not be
+    contacted on a port whose content would be stored under another identity.
+    """
+    try:
+        p = urlparse(url)
+        host = (p.hostname or "").lower()
+        port = p.port
+    except ValueError:
+        return False
+    return (p.scheme in ("http", "https") and is_v3_onion(host)
+            and port in (None, 80 if p.scheme == "http" else 443))
+
+
 def canonical_path(parsed) -> str:
-    """Normalise a URL path+query so equivalent pages share one DB identity."""
-    path = _unquote_path(parsed.path or "/")
+    """Normalise a URL path+query so equivalent pages share one DB identity.
+
+    Idempotent: canonicalising the rebuilt URL gives the same path. ``urlparse``
+    keeps ``;params`` out of ``path``, so they are folded back in (otherwise a
+    stored ``/a;b`` would come back as ``/a`` on the next fetch).
+    """
+    raw = parsed.path or "/"
+    params = getattr(parsed, "params", "")
+    if params:
+        raw = f"{raw};{params}"
+    path = _unquote_path(raw)
     path = SLASH_RE.sub("/", path)
     if not path.startswith("/"):
         path = "/" + path
@@ -100,6 +141,8 @@ def parse_seed(url: str):
     host = (p.hostname or "").lower()
     if p.scheme not in ("http", "https") or not is_v3_onion(host):
         raise ValueError(f"Not a v3 .onion URL: {url}")
-    if p.port not in (None, 80, 443):
-        raise ValueError(f"Non-default port is not supported: {url}")  # or keep the port in the identity
+    if p.port not in (None, 80 if p.scheme == "http" else 443):
+        # The port is not part of the page identity, so a mismatched default
+        # would silently contact a different service than the one given.
+        raise ValueError(f"Non-default port is not supported: {url}")
     return host, p.scheme, canonical_path(p)

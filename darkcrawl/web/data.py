@@ -11,12 +11,15 @@ other), so one slow query cannot stall the rest of the site.
 """
 import json
 import logging
+import random
 import sqlite3
 import threading
 import time
 from pathlib import Path
 
 from ..categorize import CATEGORIES, group_name
+from ..codes import State
+from ..db import STATE_CODES
 from ..db import Database as _CrawlerDatabase
 from ..operators import KIND_LABELS
 
@@ -60,12 +63,28 @@ class _Memo:
             hit = self._values.get(key)
             if hit and now - hit[0] < ttl:
                 return hit[1]
-        value = compute()
-        with self._lock:
-            if len(self._values) > 512:
-                self._values.clear()  # bound memory (per-domain keys)
-            self._values[key] = (time.monotonic(), value)
-        return value
+            event = self._refreshing.get(key)
+            owner = event is None
+            if owner:
+                event = self._refreshing[key] = threading.Event()
+        if not owner and event is not None:
+            event.wait(60)  # join the one in-flight computation
+            with self._lock:
+                hit = self._values.get(key)
+            if hit:
+                return hit[1]
+        try:
+            value = compute()
+            with self._lock:
+                if len(self._values) > 512:
+                    self._values.clear()  # bound memory (per-domain keys)
+                self._values[key] = (time.monotonic(), value)
+            return value
+        finally:
+            if owner and event is not None:
+                with self._lock:
+                    self._refreshing.pop(key, None)
+                event.set()
 
     def get_stale(self, key, ttl, compute):
         """Stale-while-revalidate: an expired-but-present value is returned
@@ -86,7 +105,9 @@ class _Memo:
             stale = hit[1] if hit else None
         if stale is not None:
             return stale  # expired but present: never block the request
-        ev.wait(60)       # cold key: join the one running rebuild
+        deadline = time.monotonic() + 180  # cold key: join the one running rebuild
+        while not ev.wait(30) and time.monotonic() < deadline:
+            pass
         with self._lock:
             hit = self._values.get(key)
             if hit:
@@ -116,6 +137,11 @@ class _Memo:
 _memo = _Memo()
 
 
+def _key(db, name: str) -> str:
+    """Memo key scoped to the database: _Memo is process-global and may see several."""
+    return f"{db.path}:{name}"
+
+
 def _bg(db, fn):
     """Memo compute on its OWN read-only connection: a background rebuild may
     run after the requesting connection was closed, and touching a closed
@@ -131,20 +157,20 @@ def _bg(db, fn):
 
 def _langs(db):
     # whole-DB scan (~25 s cold on 12M pages): rebuilt in the background
-    return _memo.get_stale("host_langs", 60, _bg(db, lambda d: d.host_langs()))
+    return _memo.get_stale(_key(db, "host_langs"), 60, _bg(db, lambda d: d.host_langs()))
 
 
 def _clusters(db):
     # whole-DB scan (~25 s cold): rebuilt in the background
-    return _memo.get_stale("clone_clusters", 60, _bg(db, lambda d: d.clone_clusters()))
+    return _memo.get_stale(_key(db, "clone_clusters"), 60, _bg(db, lambda d: d.clone_clusters()))
 
 
 def _categories(db):
-    return _memo.get("host_categories", 30, db.host_category_map)
+    return _memo.get(_key(db, "host_categories"), 30, db.host_category_map)
 
 
 def _clone_map(db):
-    clone_of = {}
+    clone_of: dict = {}
     for gid, (_hash, _bytes, members) in enumerate(_clusters(db)):
         for domain, _title in members:
             clone_of.setdefault(domain, (gid, len(members)))
@@ -159,7 +185,7 @@ def host_summary(db):
     The background rebuild opens its OWN read-only connection: the caller's
     request-scoped connection is closed when the request ends, and touching a
     closed sqlite3 connection from another thread segfaults the process."""
-    return _memo.get_stale("host_summary", 30, _bg(db, _host_summary))
+    return _memo.get_stale(_key(db, "host_summary"), 30, _bg(db, _host_summary))
 
 
 def prewarm(db):
@@ -186,8 +212,9 @@ def _host_summary(db):
     states: dict = {}
     for sid, state, n in db.conn.execute(
             "SELECT p.site_id, f.state, COUNT(*) FROM frontier f "
-            "JOIN pages p ON p.id = f.page_id WHERE f.state IN (2, 5) "
-            "GROUP BY p.site_id, f.state"):
+            "JOIN pages p ON p.id = f.page_id WHERE f.state IN (?, ?) "
+            "GROUP BY p.site_id, f.state",
+            (STATE_CODES[State.FAILED], STATE_CODES[State.CAPTCHA])):
         states.setdefault(sid, {})[state] = n
     langs = _langs(db)
     clone_of = _clone_map(db)
@@ -291,6 +318,7 @@ def host_detail(db, domain, fresh=False):
     """One host's page. Memoized per domain (big hosts cost ~0.5 s to build);
     after the TTL the rebuild happens in a background thread. Callers that
     must see the latest triage state (e.g. report.py) pass fresh=True."""
+    domain = (domain or "").strip().lower()
     if fresh:
         return _host_detail(db, domain)
     return _memo.get_stale(f"{db.path}:host:{domain}", 30,
@@ -365,15 +393,13 @@ def _host_detail(db, domain):
                     for k, t, s, at in captchas]
 
     category = None
-    try:
-        row = db.conn.execute(
-            "SELECT category, score, method, secondary, terms, updated_at "
-            "FROM host_categories WHERE site_id = ?", (sid,)).fetchone()
-        excerpt = db.conn.execute(
-            "SELECT excerpt, from_root, fetched_at FROM host_text WHERE site_id = ?",
-            (sid,)).fetchone()
-    except sqlite3.OperationalError:  # tables created by a newer crawler
-        row = excerpt = None
+    # Separate lookups: a database that predates one table must not hide the other.
+    row = (db._optional(
+        "SELECT category, score, method, secondary, terms, updated_at "
+        "FROM host_categories WHERE site_id = ?", (sid,)) or [None])[0]
+    excerpt = (db._optional(
+        "SELECT excerpt, from_root, fetched_at FROM host_text WHERE site_id = ?",
+        (sid,)) or [None])[0]
     if row and row[0] == "csam_suspected":
         # Never served by the explorer. The excerpt stays in the database only so a
         # false positive can be re-checked from the CLI (SECURITY_ANALYSIS.md §2).
@@ -417,14 +443,20 @@ def wallet_summary(confirmed, unconfirmed, txs, first_h, last_h, checked) -> str
 
 def _triage_detail(db, sid):
     """Identifiers, operator cluster, mirror family and flags of one host."""
+    ident_rows = db._optional(
+        "SELECT i.kind, i.value, i.pages, i.first_seen, i.last_seen "
+        "FROM identifiers i WHERE i.site_id = ? ORDER BY i.kind, i.value", (sid,))
+    wallets: dict = {}
+    values = [v for _, v, *_ in ident_rows]
+    if values:  # wallet data separately: a missing table must not hide the identifiers
+        marks = ",".join("?" for _ in values)
+        wallets = {v: rest for v, *rest in db._optional(
+            f"SELECT value, confirmed_sat, unconfirmed_sat, tx_count, first_height, "
+            f"last_height, checked_at FROM wallet_info WHERE value IN ({marks})", values)}
     idents = [{"kind": k, "label": KIND_LABELS.get(k, k), "value": v, "pages": n,
                "first_seen": f, "last_seen": last,
-               "wallet": wallet_summary(conf, unconf, txs, first_h, last_h, checked)}
-              for k, v, n, f, last, conf, unconf, txs, first_h, last_h, checked in db._optional(
-                  "SELECT i.kind, i.value, i.pages, i.first_seen, i.last_seen, w.confirmed_sat, "
-                  "w.unconfirmed_sat, w.tx_count, w.first_height, w.last_height, w.checked_at "
-                  "FROM identifiers i LEFT JOIN wallet_info w ON w.value = i.value "
-                  "WHERE i.site_id = ? ORDER BY i.kind, i.value", (sid,))]
+               "wallet": wallet_summary(*wallets[v]) if v in wallets else ""}
+              for k, v, n, f, last in ident_rows]
 
     def cluster(kind):
         row = db._optional("SELECT cluster_id FROM host_clusters WHERE site_id = ? AND kind = ?",
@@ -537,7 +569,7 @@ def clones_payload(db):
 
 def langs_payload(db):
     langs = _langs(db)
-    counts = {}
+    counts: dict = {}
     for lang in langs.values():
         counts[lang] = counts.get(lang, 0) + 1
     total = db.conn.execute("SELECT COUNT(*) FROM wiki").fetchone()[0]
@@ -570,7 +602,7 @@ def runs_overview(db):
                COUNT(a.id) AS attempts,
                SUM(CASE WHEN a.source = 'light' THEN 1 ELSE 0 END) AS light,
                SUM(CASE WHEN a.source = 'browser' THEN 1 ELSE 0 END) AS browser,
-               SUM(CASE WHEN a.error IS NULL THEN 1 ELSE 0 END) AS ok,
+               SUM(CASE WHEN a.id IS NOT NULL AND a.error IS NULL THEN 1 ELSE 0 END) AS ok,
                ROUND(AVG(a.duration), 1) AS avg_dur
         FROM crawl_runs r LEFT JOIN fetch_attempts a ON a.run_id = r.id
         GROUP BY r.id ORDER BY r.id DESC
@@ -595,7 +627,7 @@ def runs_overview(db):
 def activity_series(db):
     """Fetch-attempt activity over time. The full fetch_attempts scan runs in a
     background thread (stale-while-revalidate), so requests never wait on it."""
-    return _memo.get_stale("activity_series", 60, _bg(db, _activity_series))
+    return _memo.get_stale(_key(db, "activity_series"), 60, _bg(db, _activity_series))
 
 
 def _activity_series(db):
@@ -637,7 +669,7 @@ def growth_series(db):
     (no index on first_seen, and the web may not write to the crawl DB), so it
     is rebuilt in a background thread every 5 min; requests get the cached
     series instantly."""
-    return _memo.get_stale("growth_series", 300, _bg(db, _growth_series))
+    return _memo.get_stale(_key(db, "growth_series"), 300, _bg(db, _growth_series))
 
 
 def _growth_series(db):
@@ -718,7 +750,7 @@ def run_detail(db, run_id):
 
 def latency_stats(db):
     """Latency stats; several fetch_attempts scans, rebuilt in the background."""
-    return _memo.get_stale("latency_stats", 60, _bg(db, _latency_stats))
+    return _memo.get_stale(_key(db, "latency_stats"), 60, _bg(db, _latency_stats))
 
 
 def _latency_stats(db):
@@ -816,7 +848,7 @@ def captcha_stats(db):
         rows = db.conn.execute(
             "SELECT CAST(detected_at / ? AS INTEGER) * ? b, kind, COUNT(*) "
             "FROM captchas GROUP BY b, kind ORDER BY b", (bucket, bucket)).fetchall()
-        by = {}
+        by: dict = {}
         for b, k, n in rows:
             by.setdefault(b, {})[k] = n
         trend = [{"t": b, "counts": c} for b, c in sorted(by.items())]
@@ -828,16 +860,41 @@ def captcha_stats(db):
 
 # ------------------------------------------------------------ evaluation
 
+EVAL_SCAN_LIMIT = 5000  # bound one /api/eval/next request on a huge, mostly labelled DB
+
+
+def _random_hosts(db, limit: int | None = None):
+    """Yield (site id, domain, title) from a random id, wrapping once.
+
+    Cheaper than ``ORDER BY random()``: SQLite would materialise and shuffle the
+    whole wiki table on every call. Here a random row is usually eligible at
+    once, and the worst case is one sequential pass - bounded by ``limit``.
+    """
+    lo, hi = db.conn.execute("SELECT MIN(id), MAX(id) FROM wiki").fetchone()
+    if lo is None:
+        return
+    start = random.randint(lo, hi)
+    seen = 0
+    for sql in ("SELECT id, domain, COALESCE(title, '') FROM wiki WHERE id >= ? ORDER BY id",
+                "SELECT id, domain, COALESCE(title, '') FROM wiki WHERE id < ? ORDER BY id"):
+        for row in db.conn.execute(sql, (start,)):
+            if limit is not None and seen >= limit:
+                return
+            seen += 1
+            yield row
+
+
 def eval_next(db, labelled: set) -> dict | None:
     """A random not-yet-labelled host, with the evidence an analyst needs to judge it.
 
-    Hosts predicted ``csam_suspected`` are never shown for labelling.
+    Hosts predicted ``csam_suspected`` are never shown for labelling. The scan is
+    bounded: it may return None while a few unlabelled hosts remain far from the
+    random start, and the next call starts elsewhere.
     """
     predicted = _categories(db)
-    for (domain,) in db.conn.execute("SELECT domain FROM wiki ORDER BY random() LIMIT 400"):
+    for sid, domain, title in _random_hosts(db, EVAL_SCAN_LIMIT):
         if domain in labelled or predicted.get(domain, ("unknown",))[0] == "csam_suspected":
             continue
-        sid, title = db.conn.execute("SELECT id, title FROM wiki WHERE domain = ?", (domain,)).fetchone()
         excerpt = db._optional("SELECT excerpt FROM host_text WHERE site_id = ?", (sid,))
         anchors = [a for (a,) in db.conn.execute(
             "SELECT anchor FROM links WHERE dst_site_id = ? AND src_site_id != dst_site_id "
@@ -875,7 +932,7 @@ def changes_payload(db) -> dict:
     titles = dict(db.conn.execute("SELECT id, COALESCE(title, '') FROM wiki"))
     def host(sid):
         return {"domain": names.get(sid, str(sid)), "title": titles.get(sid, "")}
-    out = {"enough": True, "from": {"id": old_id, "at": old_at}, "to": {"id": new_id, "at": new_at},
+    out: dict = {"enough": True, "from": {"id": old_id, "at": old_at}, "to": {"id": new_id, "at": new_at},
            "new_hosts": [], "category_changes": [], "offline": [], "online": [], "new_phishing": []}
     for sid, (cat, _op, _mi, phish, alive) in new.items():
         before = old.get(sid)
@@ -891,7 +948,7 @@ def changes_payload(db) -> dict:
             out["online"].append(host(sid))
         if phish and not ophish:
             out["new_phishing"].append({**host(sid), "of": names.get(phish, "")})
-    counts = {k: len(v) for k, v in out.items() if isinstance(v, list)}
+    counts: dict = {k: len(v) for k, v in out.items() if isinstance(v, list)}
     for k in counts:
         out[k] = out[k][:300]
     out["counts"] = counts
@@ -929,11 +986,19 @@ def identifiers_payload(db, q="", kind="", sort="hosts", page=1, size=50) -> dic
     page = max(1, _int(page, 1))
     rows = db._optional(
         f"SELECT i.kind, i.value, COUNT(DISTINCT i.site_id) AS hosts, SUM(i.pages), "
-        f"MIN(i.first_seen) AS first_seen, MAX(i.last_seen) AS last_seen, "
-        f"w.confirmed_sat, w.unconfirmed_sat, w.tx_count, w.first_height, w.last_height, w.checked_at "
-        f"FROM identifiers i LEFT JOIN wallet_info w ON w.value = i.value {where} "
-        f"GROUP BY i.kind, i.value ORDER BY {order} LIMIT ? OFFSET ?",
+        f"MIN(i.first_seen) AS first_seen, MAX(i.last_seen) AS last_seen "
+        f"FROM identifiers i {where} GROUP BY i.kind, i.value "
+        f"ORDER BY {order} LIMIT ? OFFSET ?",
         (*params, size, (page - 1) * size))
+    # Wallet data is looked up separately: on a database without wallet_info the
+    # identifiers must still be listed (a joined query would lose all of them).
+    wallets: dict = {}
+    values = [row[1] for row in rows]
+    if values:
+        marks = ",".join("?" for _ in values)
+        wallets = {v: rest for v, *rest in db._optional(
+            f"SELECT value, confirmed_sat, unconfirmed_sat, tx_count, first_height, "
+            f"last_height, checked_at FROM wallet_info WHERE value IN ({marks})", values)}
     total = db._optional(f"SELECT COUNT(*) FROM (SELECT 1 FROM identifiers i {where} "
                          f"GROUP BY i.kind, i.value)", params)
     counts = dict(db._optional("SELECT kind, COUNT(DISTINCT value) FROM identifiers GROUP BY kind"))
@@ -943,8 +1008,8 @@ def identifiers_payload(db, q="", kind="", sort="hosts", page=1, size=50) -> dic
                   for k in KIND_LABELS if counts.get(k)],
         "rows": [{"kind": k, "label": KIND_LABELS.get(k, k), "value": v, "hosts": h, "pages": p or 0,
                   "first_seen": f, "last_seen": last,
-                  "wallet": wallet_summary(c, u, t, fh, lh, chk)}
-                 for k, v, h, p, f, last, c, u, t, fh, lh, chk in rows],
+                  "wallet": wallet_summary(*wallets[v]) if v in wallets else ""}
+                 for k, v, h, p, f, last in rows],
     }
 
 

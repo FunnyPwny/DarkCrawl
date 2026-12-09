@@ -332,6 +332,7 @@ class TorInstance:
     started_at: float = 0.0
     last_error: str | None = None
     _log_fh: BinaryIO | None = field(default=None, repr=False)
+    _ports_released: bool = field(default=False, repr=False)
 
     @property
     def cookie_path(self) -> Path:
@@ -430,10 +431,11 @@ class TorInstance:
             if stop is not None and stop.is_set():
                 self.last_error = "stopped"
                 return False
-            if self.process is None:  # stopped from another thread (pool shutdown)
+            process = self.process  # one read: stop() may clear it from another thread
+            if process is None:  # stopped from another thread (pool shutdown)
                 self.last_error = "stopped"
                 return False
-            if self.process.poll() is not None:
+            if process.poll() is not None:
                 self.last_error = "tor exited before bootstrapping"
                 return False
             if self._bootstrapped():
@@ -445,7 +447,8 @@ class TorInstance:
         return False
 
     def ok(self) -> bool:
-        if self.process is None or self.process.poll() is not None:
+        process = self.process  # one read: stop() may clear it from another thread
+        if process is None or process.poll() is not None:
             return False
         ready = control_circuits_ready(self.control_port, str(self.cookie_path))
         if ready is not None:
@@ -477,7 +480,9 @@ class TorInstance:
                 pass
             self._log_fh = None
         self.healthy = False
-        _release_ports(self.socks_port, self.control_port)
+        if not self._ports_released:  # stop() is called twice on a pool shutdown
+            self._ports_released = True
+            _release_ports(self.socks_port, self.control_port)
         if cleanup:
             shutil.rmtree(self.data_dir, ignore_errors=True)
 
@@ -903,14 +908,18 @@ class TorPool:
         payload = {"at": time.time(), "healthy": self.healthy_count(),
                    "instances": self.status(), "problems": list(self.problems)}
         path = Path(path)
-        tmp = path.with_name(path.name + ".tmp")
+        # Unique per writer: the health thread and stop() may write at once.
+        tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
             tmp.write_text(json.dumps(payload, sort_keys=True), encoding="utf-8")
             os.chmod(tmp, 0o600)
             os.replace(tmp, path)
         except OSError:
-            pass
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
 
     # -- health
 
@@ -936,8 +945,14 @@ class TorPool:
                     with self._lock:
                         if self._stop.is_set():
                             return
-                        instance.socks_port = _free_port()
-                        instance.control_port = _free_port()
+                        socks_port = _free_port()
+                        try:
+                            control_port = _free_port()
+                        except BaseException:  # never leak the first reservation
+                            _release_ports(socks_port)
+                            raise
+                        instance.socks_port, instance.control_port = socks_port, control_port
+                        instance._ports_released = False
                         instance.start()
                     ok = instance.wait_bootstrapped(self.cfg.bootstrap_timeout)
                     if self._stop.is_set():
