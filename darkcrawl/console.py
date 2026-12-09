@@ -13,9 +13,11 @@ from datetime import datetime
 
 from .codes import Onion, Tag
 
-# C0/C1 control characters, ESC included: text from crawled sites must never be
-# able to drive the operator's terminal (colours, cursor moves, window titles).
-_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+# C0/C1 control characters, ESC included, plus bidi/zero-width format
+# characters (Cf): text from crawled sites must never be able to drive the
+# operator's terminal (colours, cursor moves, window titles) or reorder it.
+_CONTROL_RE = re.compile(
+    r"[\x00-\x1f\x7f-\x9f\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]")
 
 
 def clean_text(text) -> str:

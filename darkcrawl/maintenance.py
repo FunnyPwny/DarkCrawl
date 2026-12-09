@@ -79,10 +79,22 @@ def compact(path: str, apply: bool = False) -> dict:
     if not _write_lock_free(db_path):
         raise RuntimeError("the database is in use (is a crawl running?): stop it first")
     free = shutil.disk_usage(db_path.parent).free
-    if free < 1.5 * report["file_before"]:
+    # The backup is one full copy and VACUUM builds its own temporary database:
+    # ~2x the file, plus margin, before anything is touched.
+    if free < 2.1 * report["file_before"]:
         raise RuntimeError("not enough free disk space for the backup and the rebuild")
     backup = db_path.with_name(f"{db_path.name}.bak-{time.strftime('%Y%m%d-%H%M%S')}")
-    shutil.copy2(db_path, backup)
+    # Copy through SQLite's backup API, not shutil: the main file alone can be
+    # behind the last committed transactions while the WAL is not truncated
+    # (a concurrent read-only explorer is enough to prevent that).
+    src = sqlite3.connect(db_path, timeout=30)
+    dst = sqlite3.connect(backup)
+    try:
+        src.backup(dst)
+    finally:
+        dst.close()
+        src.close()
+    shutil.copymode(db_path, backup)
     logging.info("Backup written to %s", backup)
     conn = sqlite3.connect(db_path, timeout=30)
     try:

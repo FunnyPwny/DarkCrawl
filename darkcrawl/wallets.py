@@ -63,24 +63,37 @@ def scripthash(address: str) -> str | None:
     return hashlib.sha256(script).digest()[::-1].hex() if script else None
 
 
+MAX_REPLY_BYTES = 1 << 20  # one JSON-RPC line; a broken server must not eat memory
+
+
 class ElectrumClient:
     """Minimal Electrum JSON-RPC client (newline-delimited, plain TCP)."""
 
     def __init__(self, host: str, port: int, timeout: float = 30.0):
         self.sock = socket.create_connection((host, port), timeout=timeout)
-        self.file = self.sock.makefile("rwb")
+        self.file = None
         self.next_id = 0
-        self.call("server.version", ["darkcrawl", "1.4"])
+        try:
+            self.file = self.sock.makefile("rwb")
+            self.call("server.version", ["darkcrawl", "1.4"])
+        except BaseException:  # a failed handshake must not leak the socket
+            self.close()
+            raise
 
     def call(self, method: str, params: list):
+        file = self.file
+        if file is None:
+            raise ConnectionError("Electrum client is closed")
         self.next_id += 1
-        self.file.write(json.dumps({"jsonrpc": "2.0", "id": self.next_id, "method": method,
-                                    "params": params}).encode() + b"\n")
-        self.file.flush()
+        file.write(json.dumps({"jsonrpc": "2.0", "id": self.next_id, "method": method,
+                               "params": params}).encode() + b"\n")
+        file.flush()
         while True:
-            line = self.file.readline()
+            line = file.readline(MAX_REPLY_BYTES)
             if not line:
                 raise ConnectionError("Electrum server closed the connection")
+            if not line.endswith(b"\n") and len(line) >= MAX_REPLY_BYTES:
+                raise ConnectionError("Electrum reply is too large")
             reply = json.loads(line)
             if reply.get("id") == self.next_id:  # skip notifications
                 if reply.get("error"):
@@ -89,28 +102,41 @@ class ElectrumClient:
 
     def close(self):
         try:
-            self.file.close()
+            if self.file is not None:
+                self.file.close()
             self.sock.close()
         except OSError:
             pass
 
 
 def check_server(host: str, allow_remote: bool):
+    """Validate the server address; return the address to connect to.
+
+    Only loopback is accepted by default: querying a public server would tell
+    its operator exactly which wallets are being investigated. Resolving once
+    and connecting to the validated address avoids a DNS-rebinding window.
+    """
     try:
-        loopback = ipaddress.ip_address(socket.gethostbyname(host)).is_loopback
-    except (OSError, ValueError):
-        loopback = False
+        addresses = sorted({info[4][0] for info in socket.getaddrinfo(host, None)})
+    except OSError:
+        addresses = []
+    loopback = bool(addresses) and all(
+        ipaddress.ip_address(a).is_loopback for a in addresses)
     if not loopback and not allow_remote:
         raise ValueError(f"{host} is not a loopback address; querying a remote Electrum server "
                          "reveals the wallets you investigate. Use --allow-remote-electrum to force.")
+    if loopback:
+        return next((a for a in addresses if ipaddress.ip_address(a).version == 4),
+                    addresses[0])
+    return host
 
 
 def enrich_wallets(db, host: str, port: int, allow_remote: bool = False,
                    max_age_hours: float = 24.0) -> dict:
     """Query every Bitcoin identifier not checked within ``max_age_hours``."""
-    check_server(host, allow_remote)
+    target = check_server(host, allow_remote)
     values = db.bitcoin_addresses_to_check(time.time() - max_age_hours * 3600)
-    client = ElectrumClient(host, port)
+    client = ElectrumClient(target, port)
     done = failed = 0
     try:
         for address in values:
@@ -125,14 +151,19 @@ def enrich_wallets(db, host: str, port: int, allow_remote: bool = False,
                 logging.warning("Electrum lookup failed for %s: %s", address, e)
                 failed += 1
                 continue
+            except ConnectionError as e:
+                logging.warning("Electrum connection lost: %s", e)
+                break
             heights = [h["height"] for h in history if h.get("height", 0) > 0]
             db.set_wallet_info(address, int(balance.get("confirmed", 0)),
                                int(balance.get("unconfirmed", 0)), len(history),
                                min(heights) if heights else None,
                                max(heights) if heights else None, time.time())
             done += 1
-        db.commit()
     finally:
-        client.close()
+        try:
+            db.commit()  # keep every successful lookup, even if the connection died
+        finally:
+            client.close()
     logging.info("Wallet enrichment: %d address(es) updated, %d failed", done, failed)
     return {"updated": done, "failed": failed, "candidates": len(values)}

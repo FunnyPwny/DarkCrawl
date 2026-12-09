@@ -263,6 +263,7 @@ def filter_hosts(rows, q="", lang="", clone="", state="", sort="pages",
 # when host_summary() rebuilds (new list object) all cached orders are stale.
 _order_cache: dict = {}
 _order_lock = threading.Lock()
+_ORDER_CACHE_MAX = 32  # one ordered host list per entry; see hosts_page
 
 
 def hosts_page(db, q="", lang="", clone="", state="", sort="pages",
@@ -276,6 +277,9 @@ def hosts_page(db, q="", lang="", clone="", state="", sort="pages",
             _order_cache.clear()  # summary was rebuilt since; every order is stale
             hit = None
         if hit is None:
+            if len(_order_cache) >= _ORDER_CACHE_MAX:
+                # Each entry holds a full ordered host list: bound the cache.
+                _order_cache.clear()
             hit = (rows, _filter_sort(rows, q=q, lang=lang, clone=clone, state=state,
                                       sort=sort, direction=direction, category=category))
             _order_cache[key] = hit
@@ -376,10 +380,14 @@ def _host_detail(db, domain):
         excerpt = None
     if row:
         cat, score, method, secondary, terms, updated = row
+        try:
+            parsed_terms = json.loads(terms or "[]")
+        except (TypeError, ValueError):  # a corrupt legacy row must not 500 the host page
+            parsed_terms = []
         category = {"key": cat, "label": CATEGORIES.get(cat, (cat,))[0], "score": score,
                     "method": method, "secondary": secondary,
                     "secondary_label": CATEGORIES.get(secondary, (secondary,))[0] if secondary else None,
-                    "terms": json.loads(terms or "[]"), "updated_at": updated}
+                    "terms": parsed_terms, "updated_at": updated}
 
     return {
         "domain": domain, "title": title or "", "first_seen": first,
@@ -1041,3 +1049,42 @@ def successors_payload(db, limit: int = 200) -> dict:
             out.append({"kind": kind, "label": KIND_LABELS.get(kind, kind), "value": value, **s})
     out.sort(key=lambda r: -r["new_first_seen"])
     return {"rows": out[:limit], "total": len(out), "gap_days": SUCCESSION_GAP / 86400}
+
+
+def tor_stats(db):
+    """Managed Tor health (live JSON written by the crawl) plus 24 h per-instance stats."""
+    path = Path(str(db.path)).expanduser().parent / "tor_status.json"
+    live = None
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        raw = None
+    if isinstance(raw, dict):
+        # Never trust a hand-edited file: keep the shape the frontend expects.
+        instances = raw.get("instances")
+        live = dict(raw)
+        live["instances"] = ([i for i in instances if isinstance(i, dict)]
+                             if isinstance(instances, list) else [])
+    cutoff = time.time() - 86400
+    try:
+        rows = db.conn.execute(
+            "SELECT tor_instance, tor_transport, COUNT(*), "
+            "SUM(CASE WHEN error IS NULL THEN 1 ELSE 0 END), "
+            "ROUND(AVG(duration), 1), "
+            "SUM(CASE WHEN duration >= 30 THEN 1 ELSE 0 END) "
+            "FROM fetch_attempts WHERE at > ? AND tor_instance IS NOT NULL "
+            "GROUP BY tor_instance, tor_transport ORDER BY COUNT(*) DESC",
+            (cutoff,)).fetchall()
+    except sqlite3.OperationalError:  # pre-migration database
+        rows = []
+    return {
+        "available": bool(live or rows),
+        "live": live,
+        "instances": [
+            {"instance": inst, "transport": transport, "attempts": n,
+             "ok": ok or 0,
+             "success": round(100 * (ok or 0) / n, 1) if n else 0.0,
+             "avg_duration": avg, "slow": slow or 0}
+            for inst, transport, n, ok, avg, slow in rows
+        ],
+    }

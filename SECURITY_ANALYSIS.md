@@ -35,6 +35,13 @@ The crawler deliberately keeps little:
 - **Never kept:** page bodies, images, fonts, media (blocked in the browser tier
   and never requested by the light tier), cookies, form data, screenshots.
 
+**Local Tor state (managed mode).** `tor_bridges.toml` holds private bridge
+lines: keep it mode 0600 (it is git-ignored). Managed Tor writes
+`tor_status.json` next to the database (instance labels, transports, ports and
+health only - never bridge lines), and per-instance `DataDirectory`/torrc/log
+under `~/.cache/darkcrawl/tor` (0700, removed when the instance stops). Bridge
+lines are redacted from every log and report.
+
 This keeps the damage from a bad fetch small and makes the database a metadata
 store, not a copy of the content.
 
@@ -65,7 +72,8 @@ on the analyst's machine.
   system directories read-only, `/home`, `/root`, `/tmp`, `/run`, `/var` replaced
   by empty filesystems, private PID / IPC / UTS / user namespaces, a new session
   (`--new-session` blocks terminal injection), killed with the crawler
-  (`--die-with-parent`).
+  (`--die-with-parent`). `/etc/tor` and `/etc/tor-browser` are shadowed by empty
+  tmpfs inside the sandbox, so bridge lines are not readable from it.
 - Headless mode, no extensions, no GPU, no X or Wayland display.
 - Images, fonts and media blocked by the browser at the network layer
   (`BLOCKED_RESOURCE_PATTERNS`).
@@ -94,6 +102,8 @@ resolver or clearnet traffic.
   it. A redirect to a clearnet host is never contacted (test
   `test_clearnet_redirect_is_never_requested`).
 - Browser tier: `--proxy-server` pinned to the Tor SOCKS port.
+- Browser tier: after navigation, an off-onion main document (a redirect to the
+  clearnet) is refused and never parsed or stored (`crawler._browser_fetch`).
 - Consistent User-Agent in both tiers (`config.USER_AGENT`), so the two tiers do
   not reveal themselves by differing headers.
 - Selenium Manager is set offline (`SE_OFFLINE`, `SE_AVOID_STATS`), so the
@@ -334,9 +344,12 @@ makes it lose pending work.
 | Network | Clearnet redirects never contacted | `fetch.fetch_light` |
 | Network | Connect / read / total timeouts | `config.LIGHT_*` |
 | Browser | Proxy-only egress, no local DNS, no loopback bypass | `browser.make_driver` |
+| Browser | Off-onion main document refused | `crawler._browser_fetch` |
 | Browser | WebRTC IP leak blocked | `browser.make_driver` |
 | Browser | Binary and media resources blocked | `config.BLOCKED_RESOURCE_PATTERNS` |
-| Browser | Optional bubblewrap sandbox | `browser.sandbox_args`, `--browser-sandbox` |
+| Browser | Optional bubblewrap sandbox; `/etc/tor` masked | `browser.sandbox_args`, `--browser-sandbox` |
+| Tor | Bridge lines redacted, never stored or served; file 0600 | `tor_manager.py` |
+| Tor | Managed torrc/DataDirectory 0700, removed on stop | `tor_manager.TorInstance` |
 | Browser | Selenium Manager offline | `browser.py` (`SE_OFFLINE`) |
 | Crawl | Per-host cooldown and exponential backoff | `db.mark_host_failure`, `--host-cooldown` |
 | Crawl | Seed search queries go to onion search services only: no exit node, no clearnet host is ever contacted; the engine operator sees the queries (generic a-z enumeration reveals no investigative interest) but not the analyst's IP; result pages are light-only and never stored | `seed_search.py`, `--search-seeds` |

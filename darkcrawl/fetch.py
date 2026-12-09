@@ -34,6 +34,8 @@ class LightResult:
     truncated: bool = False
     headers: dict | None = None
     duration: float = 0.0
+    tor_instance: str | None = None
+    tor_transport: str | None = None
 
 
 def make_session(tor_port: int | None = None) -> requests.Session:
@@ -70,19 +72,49 @@ def _control_command(sock, reader, command: str) -> list[str]:
             return lines
 
 
+def _control_cookie_candidates(cookie_path: str | None) -> list[str]:
+    if cookie_path:
+        return [cookie_path]
+    if config.TOR_CONTROL_COOKIE:
+        return [config.TOR_CONTROL_COOKIE]
+    return list(config.TOR_CONTROL_COOKIE_PATHS)
+
+
+def _read_control_cookie(cookie_path: str | None) -> bytes | None:
+    for path in _control_cookie_candidates(cookie_path):
+        try:
+            with open(path, "rb") as fh:
+                return fh.read(64)
+        except OSError:
+            continue
+    return None
+
+
+def control_port_for(tor_port: int | None) -> int:
+    """Control port matching a SOCKS port, or 0 when the shortcut must be skipped.
+
+    Only the system daemon's control port is implied by its SOCKS port. Another
+    daemon (Tor Browser on 9150) may have a different control port, and probing
+    9051 would then ask the wrong Tor whether circuits are ready.
+    """
+    if tor_port is None or tor_port == config.TOR_SOCKS_PORT:
+        return config.TOR_CONTROL_PORT
+    return 0
+
+
 def control_circuits_ready(port: int | None = None, cookie_path: str | None = None,
                            timeout: float = 5.0) -> bool | None:
     """Ask the local Tor daemon whether it has working circuits. Sends no traffic.
 
     None when the control port cannot be used (not listening, no readable cookie,
     authentication refused): the caller then falls back to the other probes.
+    A ``port`` of 0 disables the shortcut.
     """
     port = config.TOR_CONTROL_PORT if port is None else port
-    cookie_path = config.TOR_CONTROL_COOKIE if cookie_path is None else cookie_path
-    try:
-        with open(cookie_path, "rb") as fh:
-            cookie = fh.read(64)
-    except OSError:
+    if port == 0:
+        return None
+    cookie = _read_control_cookie(cookie_path)
+    if cookie is None:
         return None
     try:
         with socket.create_connection(("127.0.0.1", port), timeout=timeout) as sock:
@@ -97,23 +129,33 @@ def control_circuits_ready(port: int | None = None, cookie_path: str | None = No
 
 
 def _answers(session: requests.Session, url: str) -> bool:
-    """True when the host sends any HTTP answer through Tor (its content is not read)."""
+    """True when the host sends any HTTP answer through Tor (its content is not read).
+
+    Uses the short health-probe budget: a broken Tor must not block the crawl
+    for the full page-fetch timeouts (125 s connect each, up to three probes).
+    """
+    probe = config.TOR_PROBE_TIMEOUT
     try:
-        session.get(url, timeout=(config.LIGHT_CONNECT_TIMEOUT, config.LIGHT_TIMEOUT),
-                    allow_redirects=False)
-        return True
+        with session.get(url, timeout=(probe, probe), stream=True,
+                         allow_redirects=False):
+            return True  # headers arrived; the body is never downloaded for a probe
     except requests.RequestException:
         return False
 
 
-def tor_ok_light(session: requests.Session, references=None) -> bool:
+def tor_ok_light(session: requests.Session, references=None,
+                 control_port: int | None = None,
+                 cookie_path: str | None = None) -> bool:
     """Is Tor working? ``references`` returns hosts the crawl reached recently.
 
     Order: the control port (no traffic); then the reference hosts, any one of which
     answering proves the circuits; then the Tor Project's own onion service. A failed
     reference host never counts as "Tor is down" by itself.
+
+    ``control_port``/``cookie_path`` select a managed instance's control socket;
+    the defaults are the system daemon's.
     """
-    ready = control_circuits_ready()
+    ready = control_circuits_ready(control_port, cookie_path)
     if ready is not None:
         return ready
     hosts = list(references() if references else [])[:config.TOR_REFERENCE_PROBES]
@@ -124,7 +166,9 @@ def tor_ok_light(session: requests.Session, references=None) -> bool:
 
 def wait_for_tor_light(session: requests.Session, delay: float = 30.0,
                        max_delay: float = 300.0,
-                       deadline: float | None = None, references=None) -> bool:
+                       deadline: float | None = None, references=None,
+                       control_port: int | None = None,
+                       cookie_path: str | None = None) -> bool:
     """Poll the light Tor check until Tor is back, the crawl is stopped or the
     deadline passes. Patient by design: a local outage (captive portal, Tor
     restart) can last hours, and the frontier must not be burned meanwhile.
@@ -136,7 +180,10 @@ def wait_for_tor_light(session: requests.Session, delay: float = 30.0,
         stop_event.wait(wait)
         if stop_event.is_set():
             return False
-        if tor_ok_light(session, references):
+        if deadline is not None and time.time() >= deadline:
+            return False  # a probe can take a while: do not overshoot --max-hours
+        if tor_ok_light(session, references, control_port=control_port,
+                        cookie_path=cookie_path):
             logging.info("Tor is back, resuming the crawl.")
             return True
         wait = min(wait * 2, max_delay)
@@ -213,7 +260,8 @@ def fetch_light(session: requests.Session, url: str) -> LightResult:
             for chunk in r.iter_content(chunk_size=config.CHUNK_SIZE):
                 if chunk:
                     body.extend(chunk)
-                if len(body) >= config.MAX_BODY_BYTES:
+                if len(body) > config.MAX_BODY_BYTES:
+                    # >, not >=: a complete body exactly at the cap is not truncated.
                     del body[config.MAX_BODY_BYTES:]
                     truncated = True
                     break

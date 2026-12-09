@@ -170,7 +170,9 @@ def driver_alive(driver) -> bool:
     except Exception:
         return False
 
-def restart_after_crash(driver, page: str, tor_port: int | None = None):
+def restart_after_crash(driver, page: str, tor_port: int | None = None,
+                        control_port: int | None = None,
+                        cookie_path: str | None = None):
     """Replace a dead browser. Returns the new driver, or None if Tor cannot be reached
     with a fresh browser. Page state is handled by the caller."""
     if stop_event.is_set():
@@ -189,7 +191,7 @@ def restart_after_crash(driver, page: str, tor_port: int | None = None):
         except Exception as e:
             logging.error("Could not start browser (%d/3): %s", attempt, e)
         else:
-            if tor_ok(new_driver):
+            if tor_ok(new_driver, control_port=control_port, cookie_path=cookie_path):
                 return new_driver
             quit_driver(new_driver)
             logging.warning("Browser restarted but Tor is not ready (%d/3)", attempt)
@@ -220,6 +222,12 @@ def sandbox_args(driver_path: str) -> list[str]:
     """
     args = ["--ro-bind", "/usr", "/usr", "--ro-bind", "/etc", "/etc",
             "--ro-bind", "/sys", "/sys"]
+    # /etc must be readable, but it is not harmless: Tor's bridge lines live in
+    # /etc/tor/torrc. Shadow the Tor config directories with empty tmpfs so a
+    # browser exploit cannot read them.
+    for hidden in ("/etc/tor", "/etc/tor-browser"):
+        if os.path.isdir(hidden):
+            args += ["--tmpfs", hidden]
     for top in ("/bin", "/sbin", "/lib", "/lib32", "/lib64", "/libx32"):
         if os.path.islink(top):
             args += ["--symlink", os.readlink(top), top]
@@ -247,7 +255,13 @@ class SandboxedService(Service):
 
     def __init__(self, bwrap: str, driver_path: str, **kwargs):
         super().__init__(executable_path=bwrap, **kwargs)
+        # Selenium's Service honours SE_CHROMEDRIVER and would replace the bwrap
+        # executable with it, silently running chromedriver outside the sandbox.
+        self._path = bwrap
         self._sandbox = sandbox_args(driver_path)
+
+    def env_path(self):
+        return None
 
     def command_line_args(self) -> list[str]:
         return self._sandbox + super().command_line_args()
@@ -310,11 +324,12 @@ def make_driver(tor_port: int | None = None):
         raise
     return driver
 
-def tor_ok(driver, references=None) -> bool:
+def tor_ok(driver, references=None, control_port: int | None = None,
+           cookie_path: str | None = None) -> bool:
     """Is Tor working? Same order as fetch.tor_ok_light, but the fallbacks load pages
     in the browser: the control port first (no traffic), then the reference hosts,
     then the Tor Project's own onion service. Never a clearnet site."""
-    ready = control_circuits_ready()
+    ready = control_circuits_ready(control_port, cookie_path)
     if ready is not None:
         return ready
     hosts = list(references() if references else [])[:config.TOR_REFERENCE_PROBES]
@@ -329,12 +344,14 @@ def tor_ok(driver, references=None) -> bool:
     return False
 
 
-def wait_for_tor(driver, attempts: int = 3, delay: float = 20) -> bool:
+def wait_for_tor(driver, attempts: int = 3, delay: float = 20,
+                 control_port: int | None = None,
+                 cookie_path: str | None = None) -> bool:
     """Poll the Tor check page until Tor is back, or give up."""
     for attempt in range(1, attempts + 1):
         if stop_event.wait(delay):
             return False
-        if tor_ok(driver):
+        if tor_ok(driver, control_port=control_port, cookie_path=cookie_path):
             return True
         logging.warning("Tor not ready (attempt %d/%d)", attempt, attempts)
     return False

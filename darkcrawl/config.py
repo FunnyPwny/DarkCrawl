@@ -32,14 +32,36 @@ MAX_REDIRECTS = 5
 # 2. hosts the crawl already reached (TOR_REFERENCE_PROBES of them);
 # 3. the Tor Project's own onion service (address checked on onion.torproject.org).
 TOR_CONTROL_PORT = 9051
-TOR_CONTROL_COOKIE = os.environ.get("DARKCRAWL_TOR_COOKIE", "/var/lib/tor/control_auth_cookie")
+# Control cookie: DARKCRAWL_TOR_COOKIE overrides. Otherwise both conventional
+# paths are tried (Debian's tor service writes /run/tor/control.authcookie,
+# while older setups use /var/lib/tor/control_auth_cookie).
+TOR_CONTROL_COOKIE = os.environ.get("DARKCRAWL_TOR_COOKIE")
+TOR_CONTROL_COOKIE_PATHS = ("/var/lib/tor/control_auth_cookie",
+                           "/run/tor/control.authcookie")
 TOR_REFERENCE_PROBES = 2
+# Budget for one Tor health-probe request. The page-fetch timeouts are tuned
+# for onion latency but make a broken-Tor probe block the crawl for minutes.
+TOR_PROBE_TIMEOUT = 30
 # Hosts that answered over HTTP in this window are valid probes for the Tor
 # health check (reference_hosts).
 TOR_PROBE_REFERENCE_HOURS = 48
 TOR_ONION_CHECK = "2gzyxa5ihm7nsggfxnu52rck2vv4rvmdlkiu3zzui5du4xyclen53wid.onion"
 # Skip the Tor probe after a network failure if Tor was verified this recently.
 TOR_RECHECK_INTERVAL = 60
+# Managed Tor (--tor-mode managed/auto): user-space tor processes started from
+# tor_bridges.toml. Each instance gets its own DataDirectory and SOCKS port.
+TOR_INSTANCES = 2
+TOR_BOOTSTRAP_TIMEOUT = 120.0
+TOR_HEALTH_INTERVAL = 30.0
+# Bridged links are slower and more fragile than direct ones: keep fewer
+# fetches in flight per worker so one bridge is not asked to build 78 circuits
+# at once (run 92: 3.5k pages/h vs 18.6k/h on a healthy direct link).
+TOR_BRIDGE_PREFETCH = 3
+# A 0xF0 "onion:offline" answer is definitive when it arrives at once. Behind
+# a slow HSDir lookup it can also mean "Tor gave up after its 120 s timeout",
+# which is not proof that the service is gone: retry those instead of parking
+# the host. Fast answers keep the old, definitive behaviour.
+SLOW_ONION_OFFLINE = 30.0
 
 # Heavy browser resources that cannot contain links.
 BLOCKED_RESOURCE_PATTERNS = [
@@ -52,7 +74,9 @@ MAX_PER_PATTERN = 50
 # Crawl breadth limits (0 = unlimited); also settable via --max-per-host /
 # --max-depth, whose defaults come from here so a settings file can set them.
 MAX_PER_HOST = 0
-MAX_DEPTH = 0
+# 10 keeps the frontier finishable: at depth 12 the pending backlog reached
+# 4.5M pages (~9 days at the time), while real sites rarely need more than 10.
+MAX_DEPTH = 10
 # Failed hosts are retried after base * 2**failures seconds, capped at max.
 HOST_BACKOFF_BASE = 60
 HOST_BACKOFF_MAX = 86400

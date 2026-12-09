@@ -3,7 +3,6 @@
 import logging
 import re
 from dataclasses import dataclass
-from html import unescape
 from html.parser import HTMLParser
 from urllib.parse import urldefrag, urljoin, urlparse
 
@@ -281,18 +280,56 @@ def parse_page_links(html: str, page_url: str):
     return links, parser.page_title, anchors
 
 
-_INVISIBLE_RE = re.compile(
-    r"<(script|style|noscript|template|svg|head)\b[^>]*>.*?</\1\s*>|<!--.*?-->", re.I | re.S)
-_TAG_RE = re.compile(r"<[^>]+>")
+_SKIP_TAGS = frozenset({"script", "style", "noscript", "template", "svg", "title"})
 _SPACE_RE = re.compile(r"\s+")
+
+
+class _TextParser(HTMLParser):
+    """Collect the text a reader sees, in one linear pass.
+
+    A regex removing ``<script>…</script>`` blocks backtracks quadratically on
+    hostile HTML (an unclosed tag scans to the end of the document), which a
+    crawled page could use to stall the crawl for minutes. HTMLParser is linear
+    and already tolerant of malformed pages.
+    """
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)  # entities are decoded once
+        self.parts: list[str] = []
+        self._skip = 0
+
+    def handle_starttag(self, tag, attrs):
+        if tag in _SKIP_TAGS:
+            self._skip += 1
+        self.parts.append(" ")  # tags separate words, like the old regex
+
+    def handle_startendtag(self, tag, attrs):
+        self.parts.append(" ")
+
+    def handle_endtag(self, tag):
+        if tag in _SKIP_TAGS and self._skip:
+            self._skip -= 1
+        self.parts.append(" ")
+
+    def handle_data(self, data):
+        if not self._skip:
+            self.parts.append(data)
+
+    def text(self) -> str:
+        return "".join(self.parts)
 
 
 def visible_text(html: str, limit: int | None = None) -> str:
     """The text a reader would see: no scripts, styles, head or markup, whitespace collapsed."""
     if not html:
         return ""
-    text = _TAG_RE.sub(" ", _INVISIBLE_RE.sub(" ", html))
-    text = _SPACE_RE.sub(" ", unescape(text)).strip()
+    parser = _TextParser()
+    try:
+        parser.feed(html)
+        parser.close()
+    except Exception:  # a malformed page yields the text collected so far
+        pass
+    text = _SPACE_RE.sub(" ", parser.text()).strip()
     return text[:limit] if limit else text
 
 

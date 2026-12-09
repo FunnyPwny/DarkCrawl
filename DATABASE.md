@@ -164,6 +164,8 @@ Read-only commands (`--stats`, exports) do not create a run row.
 | `status` | INTEGER | HTTP status, if known. |
 | `error` | TEXT | Error reason, if any. |
 | `duration` | REAL | Elapsed seconds for this tier. |
+| `tor_instance` | TEXT | Managed Tor instance label (NULL for the external daemon). Added by an in-place migration on older databases. |
+| `tor_transport` | TEXT | Bridge transport used (`obfs4`, `snowflake`, `meek_lite`, `webtunnel`, `direct`). |
 
 ### `path_patterns` — templated path caps
 

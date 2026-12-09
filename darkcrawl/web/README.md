@@ -139,7 +139,7 @@ exports and in `--export-analysis`.
 `/api/stats`, `/api/hosts?q=&lang=&clone=&state=&category=&sort=&dir=&page=&size=`,
 `/api/host?domain=…`, `/api/clones`, `/api/langs`, `/api/runs`, `/api/activity`,
 `/api/growth`, `/api/errors`, `/api/run?id=…`, `/api/latency`, `/api/health`,
-`/api/captchas`, `/api/categories`, `/api/operators`, `/api/communities`, `/api/graph/status`,
+`/api/captchas`, `/api/tor`, `/api/categories`, `/api/operators`, `/api/communities`, `/api/graph/status`,
 `/api/graph/overview`, `/api/graph/community?id=&sub=&flat=&top=&minw=&links=`,
 `/api/graph/host?domain=&top=&links=`, `/api/changes`, `/api/eval/next`, `/api/eval/metrics`,
 `/api/watchlist`, `/api/alerts/count`, `/api/identifiers?q=&kind=&sort=&page=`, `/api/identifier?kind=&value=`, `/api/successors`, `/api/search?q=&category=&page=`,

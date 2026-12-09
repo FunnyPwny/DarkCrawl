@@ -168,22 +168,23 @@ class Snapshot:
 
     def _edges_among(self, chosen: set, min_weight: int, max_links: int) -> list:
         """Heaviest edges with both ends in ``chosen`` (scans chosen out-edges only)."""
-        found = []
+        if max_links <= 0:
+            return []
+        # Bounded min-heap while scanning: a big community can have millions of
+        # internal edges and materialising them all spikes memory per request.
+        top: list = []
         for i in chosen:
             for e in range(self.out_start[i], self.out_start[i + 1]):
                 w = self.weight[e]
                 # Redirects are always kept: they are rare and telling.
-                if (w >= min_weight or self.redirect[e]) and self.dst[e] in chosen:
-                    found.append((self.redirect[e], w, i, self.dst[e]))
-        if max_links <= 0:
-            return []
-        # Keep only the heaviest max_links: a partial heap select is O(m log k)
-        # instead of sorting every candidate edge (matters at 5k hosts / 20k edges).
-        if len(found) > max_links * 4:
-            top = heapq.nlargest(max_links, found)
-        else:
-            found.sort(reverse=True)
-            top = found[:max_links]
+                if not (w >= min_weight or self.redirect[e]) or self.dst[e] not in chosen:
+                    continue
+                entry = (self.redirect[e], w, i, self.dst[e])
+                if len(top) < max_links:
+                    heapq.heappush(top, entry)
+                elif entry > top[0]:
+                    heapq.heapreplace(top, entry)
+        top.sort(reverse=True)
         return [{"source": self.domains[i], "target": self.domains[j], "weight": w,
                  **({"redirect": True} if r else {})}
                 for r, w, i, j in top]
@@ -312,10 +313,20 @@ def db_version(db) -> tuple:
         "FROM wiki").fetchone()
     pages = c.execute("SELECT MAX(id) FROM pages").fetchone()
     links = c.execute("SELECT MAX(rowid) FROM links").fetchone()
-    small = [c.execute(f"SELECT COUNT(*), MAX(rowid) FROM {t}").fetchone()
-             for t in ("host_categories", "host_flags", "host_clusters")]
+    # The triage tables are replaced wholesale (DELETE + INSERT), so COUNT/MAX(rowid)
+    # alone can be identical before and after a run (host_categories' rowid is the
+    # site id). Aggregate the content too, or the explorer keeps stale triage data.
+    categories = c.execute(
+        "SELECT COUNT(*), MAX(rowid), COALESCE(MAX(updated_at), 0), "
+        "COALESCE(SUM(length(category)), 0) FROM host_categories").fetchone()
+    flags = c.execute(
+        "SELECT COUNT(*), MAX(rowid), COALESCE(MAX(updated_at), 0), "
+        "COALESCE(SUM(length(flag)), 0) FROM host_flags").fetchone()
+    clusters = c.execute(
+        "SELECT COUNT(*), MAX(rowid), COALESCE(SUM(cluster_id), 0), "
+        "COALESCE(SUM(length(kind)), 0) FROM host_clusters").fetchone()
     captchas = c.execute("SELECT COUNT(*), MAX(id) FROM captchas").fetchone()
-    return (wiki, pages, links, captchas, *small)
+    return (wiki, pages, links, captchas, categories, flags, clusters)
 
 
 class GraphCache:

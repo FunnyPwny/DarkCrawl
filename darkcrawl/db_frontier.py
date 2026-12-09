@@ -1,5 +1,6 @@
 """Frontier queue: pending selection, page states, retries, backoff, CAPTCHA state, crawl runs and fetch attempts."""
 import json
+import sqlite3
 import time
 
 from .codes import State
@@ -16,10 +17,22 @@ class FrontierStore(StoreBase):
             "UPDATE frontier SET retries = retries + 1 WHERE page_id = ?",
             (page_id,),
         )
-        return self.conn.execute(
+        row = self.conn.execute(
             "SELECT retries FROM frontier WHERE page_id = ?",
             (page_id,),
-        ).fetchone()[0]
+        ).fetchone()
+        return row[0] if row else 0
+
+    @locked
+    def reset_browser_tried(self, page_id: int):
+        """Let a requeued page escalate to the browser again.
+
+        ``browser_tried`` is set before a page is dispatched; if the browser
+        crashed or Tor went down, the page never got its browser verdict and
+        must not be locked out of the browser on its next attempt.
+        """
+        self.conn.execute("UPDATE frontier SET browser_tried = 0 WHERE page_id = ?",
+                          (page_id,))
 
     @locked
     def frontier_exists(self, page_id: int) -> bool:
@@ -436,12 +449,24 @@ class FrontierStore(StoreBase):
 
     @locked
     def log_attempt(self, run_id: int | None, page_id: int, source: str, status,
-                    error: str | None, duration: float):
-        self.conn.execute(
-            "INSERT INTO fetch_attempts (run_id, page_id, at, source, status, error, duration) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (run_id, page_id, time.time(), source, status, error, duration),
-        )
+                    error: str | None, duration: float,
+                    tor_instance: str | None = None,
+                    tor_transport: str | None = None):
+        params = (run_id, page_id, time.time(), source, status, error, duration,
+                  tor_instance, tor_transport)
+        try:
+            self.conn.execute(
+                "INSERT INTO fetch_attempts (run_id, page_id, at, source, status, error, "
+                "duration, tor_instance, tor_transport) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                params,
+            )
+        except sqlite3.OperationalError:
+            # Pre-migration database opened by an older process: keep the attempt.
+            self.conn.execute(
+                "INSERT INTO fetch_attempts (run_id, page_id, at, source, status, error, "
+                "duration) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                params[:7],
+            )
 
     @locked
     def stats(self) -> dict:

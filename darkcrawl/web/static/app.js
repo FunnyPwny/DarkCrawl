@@ -1101,9 +1101,26 @@ function backoffTable(rows, now) {
   for (const r of rows) h += `<tr class="hostrow" data-domain="${esc(r.domain)}"><td class="mono">${esc(r.domain)}</td><td>${r.failures}</td><td>${fmtDur(Math.max(0, r.next_retry_at - now))}</td></tr>`;
   return h + "</tbody></table>";
 }
+function torTable(tor) {
+  const live = tor.live && tor.live.instances ? tor.live.instances : [];
+  const rows = tor.instances || [];
+  if (!live.length && !rows.length) return '<div class="meta">No managed Tor instances recorded.</div>';
+  let h = "";
+  if (live.length) {
+    h += '<table class="tbl"><thead><tr><th>Instance</th><th>Transport</th><th>Health</th><th>SOCKS</th></tr></thead><tbody>';
+    for (const i of live) h += `<tr><td class="mono">${esc(i.label)}</td><td>${esc(i.transport || "direct")}</td><td>${i.healthy ? "ok" : "down"}</td><td class="mono">${i.socks_port}</td></tr>`;
+    h += "</tbody></table>";
+  }
+  if (rows.length) {
+    h += '<table class="tbl"><thead><tr><th>Instance (24h)</th><th>Attempts</th><th>Success</th><th>Avg</th><th>≥30s</th></tr></thead><tbody>';
+    for (const r of rows) h += `<tr><td class="mono">${esc(r.instance)} <span class="meta">${esc(r.transport || "")}</span></td><td>${fmtNum(r.attempts)}</td><td>${r.success}%</td><td>${r.avg_duration != null ? r.avg_duration + "s" : "—"}</td><td>${fmtNum(r.slow)}</td></tr>`;
+    h += "</tbody></table>";
+  }
+  return h;
+}
 async function renderHealth() {
   const seq = renderSeq;
-  const [d, lat] = await Promise.all([api("/api/health"), api("/api/latency")]);
+  const [d, lat, tor] = await Promise.all([api("/api/health"), api("/api/latency"), api("/api/tor")]);
   if (stale(seq)) return;
   const st = d.states || {}, t = lat.tiers || {};
   let html = pageHead("Fetch health", "Is fetching working, and how fast? Success and speed over time, then the " +
@@ -1122,6 +1139,8 @@ async function renderHealth() {
     '<div class="panel"><h2>Active backoffs</h2>' + backoffTable(d.backoffs, d.now) + "</div></div>";
   html += '<div class="cols"><div class="panel"><h2>Duration distribution</h2>' + distBars(lat.distribution) + "</div>" +
     '<div class="panel"><h2>Slowest sites (avg, ≥2 fetches)</h2>' + slowHostsTable(lat.slow_hosts) + "</div></div>";
+  html += '<div class="panel"><h2>Tor instances</h2>' + torTable(tor) +
+    '<div class="meta">Live pool from tor_status.json; 24 h figures from fetch_attempts with a known instance.</div></div>';
   view.innerHTML = html;
   drawLineChart($("#health-rate"), d.success_trend.map((p) => ({ t: p.t, v: p.rate })), "#2ecc71",
     { w: 430, h: 160, maxY: 100, yFmt: (v) => Math.round(v) + "%", tip: (p) => p.v + "% success" });

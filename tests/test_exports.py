@@ -1,4 +1,5 @@
 """Graph, CSV and HTML export tests."""
+import csv
 import json
 import os
 import sys
@@ -170,6 +171,16 @@ class TestExports(unittest.TestCase):
         lp = os.path.join(self.tmp.name, "langs.csv")
         exporters.export_langs(self.db, lp)
         self.assertIn("en", Path(lp).read_text(encoding="utf-8"))
+
+    def test_csv_cells_cannot_start_a_formula(self):
+        self.db.upsert_site(HOST_A, '=HYPERLINK("http://example","x")', NOW)
+        self.db.commit()
+        path = os.path.join(self.tmp.name, "pages.csv")
+        exporters.export_pages_csv(self.db, path)
+        with open(path, encoding="utf-8", newline="") as fh:
+            rows = list(csv.reader(fh))
+        row = next(r for r in rows if len(r) > 2 and r[1] == HOST_A)
+        self.assertTrue(row[2].startswith("'="))  # neutralised for spreadsheets
 
     def test_host_graph_viz_attributes(self):
         G = exporters.build_host_graph(self.db)

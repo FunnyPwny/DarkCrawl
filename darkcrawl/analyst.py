@@ -133,8 +133,12 @@ class AnalystDB:
             self._write("UPDATE alerts SET acknowledged_at = ? WHERE acknowledged_at IS NULL",
                         (time.time(),))
         else:
-            for i in ids:
-                self._write("UPDATE alerts SET acknowledged_at = ? WHERE id = ?", (time.time(), int(i)))
+            now = time.time()
+            with self.lock:
+                self.conn.executemany(
+                    "UPDATE alerts SET acknowledged_at = ? WHERE id = ?",
+                    [(now, int(i)) for i in ids])
+                self.conn.commit()
 
 
 # ---------------------------------------------------------------- metrics

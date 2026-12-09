@@ -1,5 +1,6 @@
 """Schema, state codes and the write-lock decorator shared by the database mixins."""
 import functools
+import logging
 import re
 import sqlite3
 from typing import Any
@@ -83,7 +84,9 @@ CREATE TABLE IF NOT EXISTS fetch_attempts (
     source TEXT NOT NULL,
     status INTEGER,
     error TEXT,
-    duration REAL
+    duration REAL,
+    tor_instance TEXT,
+    tor_transport TEXT
 );
 CREATE TABLE IF NOT EXISTS path_patterns (
     site_id INTEGER NOT NULL REFERENCES wiki(id),
@@ -242,6 +245,27 @@ def schema_complete(conn: sqlite3.Connection) -> bool:
     return wanted <= present
 
 
+def ensure_attempt_columns(conn: sqlite3.Connection) -> None:
+    """Add the Tor telemetry columns to a database created before they existed.
+
+    ``schema_complete`` only checks objects, not columns, so an older database
+    would otherwise keep the old ``fetch_attempts`` shape. The ALTER is cheap
+    and idempotent; a read-only connection never reaches this function.
+    """
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(fetch_attempts)")}
+    changed = False
+    for name in ("tor_instance", "tor_transport"):
+        if name not in columns:
+            try:
+                conn.execute(f"ALTER TABLE fetch_attempts ADD COLUMN {name} TEXT")
+                changed = True
+            except sqlite3.OperationalError as e:
+                # Best effort: telemetry is optional and the crawl must start.
+                logging.debug("Could not add fetch_attempts.%s: %s", name, e)
+    if changed:
+        conn.commit()
+
+
 def locked(fn):
     """Serialize access: SQLite connections are shared by the crawl threads."""
     @functools.wraps(fn)
@@ -258,8 +282,15 @@ class StoreBase:
     lock: Any  # a threading.RLock created by Database
 
     def _optional(self, sql: str, params=()) -> list:
-        """Query a triage table that a read-only DB may predate (then: no rows)."""
+        """Query a triage table that a read-only DB may predate (then: no rows).
+
+        Only "missing object" errors are swallowed: a malformed database or a
+        disk error must surface instead of quietly becoming an empty view.
+        """
         try:
             return self.conn.execute(sql, params).fetchall()
-        except sqlite3.OperationalError:
-            return []
+        except sqlite3.OperationalError as e:
+            message = str(e).lower()
+            if "no such table" in message or "no such column" in message:
+                return []
+            raise

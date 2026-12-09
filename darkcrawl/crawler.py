@@ -33,6 +33,7 @@ from .console import progress
 from .db import SCHEME_CODES, Database
 from .fetch import (
     LightResult,
+    control_port_for,
     fetch_light,
     make_session,
     needs_browser,
@@ -154,7 +155,8 @@ def reference_hosts(db: Database, count: int | None = None) -> list[str]:
 def ensure_tor(session, allow_browser: bool = True, tor_port: int | None = None,
                references=None) -> bool:
     """Fast Tor check; fall back to the browser only if the light probe fails."""
-    if tor_ok_light(session, references):
+    control = control_port_for(tor_port)
+    if tor_ok_light(session, references, control_port=control):
         return True
     if not allow_browser:
         logging.error("Lightweight Tor check failed (light-only mode: no browser fallback).")
@@ -166,7 +168,7 @@ def ensure_tor(session, allow_browser: bool = True, tor_port: int | None = None,
         logging.error("Could not start browser for the Tor check: %s", e)
         return False
     try:
-        return tor_ok(driver, references)
+        return tor_ok(driver, references, control_port=control)
     finally:
         quit_driver(driver)
 
@@ -296,7 +298,7 @@ def crawl(session, db: Database, start_urls: list, max_hours: float,
           light_only: bool = False, tor_port: int | None = None,
           analyst_path=None, watch_recheck_hours: float = 3.0,
           triage_every_hours: float = 0.0, search_seeds_every: float = 0.0,
-          engines_file=None):
+          engines_file=None, tor_pool=None):
     return Crawl(
         session, db, max_hours=max_hours, max_per_host=max_per_host, max_depth=max_depth,
         recrawl_after_days=recrawl_after_days, driver=driver, quiet=quiet,
@@ -305,7 +307,7 @@ def crawl(session, db: Database, start_urls: list, max_hours: float,
         detect_captchas=detect_captchas, light_only=light_only, tor_port=tor_port,
         analyst_path=analyst_path, watch_recheck_hours=watch_recheck_hours,
         triage_every_hours=triage_every_hours, search_seeds_every=search_seeds_every,
-        engines_file=engines_file,
+        engines_file=engines_file, tor_pool=tor_pool,
     ).run(start_urls)
 
 
@@ -325,7 +327,7 @@ class Crawl:
                  max_per_pattern: int, run_id: int | None, detect_captchas: bool,
                  light_only: bool, tor_port: int | None, analyst_path,
                  watch_recheck_hours: float, triage_every_hours: float,
-                 search_seeds_every: float = 0.0, engines_file=None):
+                 search_seeds_every: float = 0.0, engines_file=None, tor_pool=None):
         self.session = session
         self.db = db
         self.max_per_host = max_per_host
@@ -347,6 +349,7 @@ class Crawl:
         self.triage_every_hours = triage_every_hours
         self.search_seeds_every = search_seeds_every
         self.engines_file = engines_file
+        self.tor_pool = tor_pool
 
         self.fetched_per_host: Counter[str] = Counter()
         self.crashes: Counter[int] = Counter()  # frontier id -> browser crashes during this run
@@ -397,7 +400,14 @@ class Crawl:
                                                 name="icon-drainer", daemon=True)
             self.icon_thread.start()
         # A deep queue keeps every worker busy through main-thread pauses.
-        self.prefetch = max(4, self.workers * config.PREFETCH_PER_WORKER) if self.executor else 0
+        # Bridged links build circuits slowly: keep the window narrower when a
+        # managed pool is in use (run 92 was overloaded at ~78 in flight).
+        per_worker = config.TOR_BRIDGE_PREFETCH if self.tor_pool is not None \
+            else config.PREFETCH_PER_WORKER
+        self.prefetch = max(4, self.workers * per_worker) if self.executor else 0
+        if self.tor_pool is not None:
+            logging.info("Bridged fetch window: %d in flight (%d worker(s) × %d).",
+                         self.prefetch, self.workers, per_worker)
         self.fetch_cap = self.prefetch  # fetches in flight (never throttled)
         now = time.time()
         self.budget = {"sites": self.db.mirror_budget_sites(), "at": now}
@@ -411,7 +421,14 @@ class Crawl:
 
         try:
             self._main_loop()
-        finally:
+        except BaseException:
+            # An abnormal exit must not orphan Chrome/chromedriver: the driver
+            # never reaches the caller in this path.
+            self._shutdown()
+            quit_driver(self.bstate["driver"])
+            self.bstate["driver"] = None
+            raise
+        else:
             self._shutdown()
         return self.bstate["driver"]
 
@@ -469,8 +486,7 @@ class Crawl:
                     logging.info("Frontier exhausted.")
                     break
                 results = (
-                    (item, self._light_worker(item[-1]) if self.use_light else None)
-                    for item in batch
+                    self._sync_result(item) for item in batch
                 )
 
             abort = False
@@ -561,12 +577,39 @@ class Crawl:
     # ------------------------------------------------------- light workers
 
     def _light_worker(self, url: str) -> LightFetch:
-        # requests.Session is not thread-safe: one per worker thread.
-        worker_session = getattr(self.local, "session", None)
+        instance = None
+        if self.tor_pool is not None:
+            instance = self.tor_pool.pick(threading.get_ident())
+            if instance is None:
+                # Every managed instance is down. Report a network failure so
+                # the normal outage handling requeues the page and waits.
+                light = LightResult(final_url=url, html="", responses=[],
+                                    error="ConnectTimeout")
+                return LightFetch(light, {}, None, {})
+        # requests.Session is not thread-safe: one per worker thread and Tor
+        # instance. A restarted instance gets a new port/key and a new session.
+        sessions = getattr(self.local, "sessions", None)
+        if sessions is None:
+            sessions = self.local.sessions = {}
+        if self.tor_pool is not None:
+            # A restarted instance gets a new port/key: drop and close sessions
+            # that point at ports which no longer belong to the pool.
+            live = {i.key for i in self.tor_pool.instances}
+            for stale_key in [k for k in sessions if k not in live]:
+                stale = sessions.pop(stale_key)
+                try:
+                    stale.close()
+                except Exception:  # noqa: BLE001 - closing is best effort
+                    pass
+        key = instance.key if instance is not None else "external"
+        worker_session = sessions.get(key)
         if worker_session is None:
-            worker_session = make_session(self.tor_port)
-            self.local.session = worker_session
+            port = instance.socks_port if instance is not None else self.tor_port
+            worker_session = sessions[key] = make_session(port)
         light = fetch_light(worker_session, url)
+        if instance is not None:
+            light.tor_instance = instance.label
+            light.tor_transport = instance.transport
         links, title, anchors = {}, None, {}
         if not light.blocked and light.html:
             links, title, anchors = parse_page_links(light.html, light.final_url)
@@ -580,6 +623,20 @@ class Crawl:
         finally:
             with self.busy_lock:
                 self.stats["busy"] -= 1
+
+    def _sync_result(self, item):
+        """One light result for the non-executor path, guarded like the executor.
+
+        With ``--workers 1`` the fetch runs on the main thread: without this
+        guard a single unexpected exception (a parser bug on hostile HTML, a
+        session error) would abort the whole crawl instead of one page.
+        """
+        try:
+            return item, (self._light_worker(item[-1]) if self.use_light else None)
+        except Exception as e:  # noqa: BLE001 - isolate one page
+            logging.warning("Light worker failed for %s: %s", item[-1], type(e).__name__)
+            failed = LightResult(item[-1], "", [], error=f"worker:{type(e).__name__}")
+            return item, LightFetch(failed, {}, None)
 
     def _submit_more(self):
         """Top the executor up, excluding hosts already in flight or in the browser."""
@@ -648,7 +705,7 @@ class Crawl:
         from .fetch import make_session
         from .icons import fetch_icon
         try:
-            session = make_session(self.tor_port)
+            session = make_session(self._tor_port())
         except Exception as e:
             logging.warning("Inline icon drainer disabled: %s", e)
             return
@@ -775,12 +832,64 @@ class Crawl:
             self.browser_jobs.qsize(), " (busy)" if self.in_browser else "",
             60 * self.stats["ok"] / elapsed, len(self.cache["rows"]), self.stats["longest_stall"],
             self.stats["icons_ok"])
+        if self.tor_pool is not None:
+            logging.info("tor: %d/%d managed instances healthy", self.tor_pool.healthy_count(),
+                         len(self.tor_pool.instances))
         self.stats.update(ok=0, last_log=now, longest_stall=0.0)
 
     # ---------------------------------------------------- host bookkeeping
 
     def _probe_hosts(self) -> list[str]:
         return reference_hosts(self.db)
+
+    def _browser_instance(self):
+        """The Tor instance the (single) browser should use: primary if healthy."""
+        pool = self.tor_pool
+        if pool is None:
+            return None
+        if pool.primary is not None and pool.primary.healthy:
+            return pool.primary
+        return pool.pick("browser") or pool.primary
+
+    def _browser_target(self, record: bool = False) -> tuple[int | None, dict]:
+        """(SOCKS port, Tor control kwargs) of one consistent instance."""
+        instance = self._browser_instance()
+        if record and instance is not None:  # the page's own instance, for telemetry
+            self.bstate["page_instance"] = instance
+        if instance is None:
+            control = control_port_for(self.tor_port)
+            # The default control port is already tor_ok's default: only pass it
+            # when the SOCKS port is not the system daemon's (then 0 = skip).
+            return self.tor_port, ({} if control == config.TOR_CONTROL_PORT
+                                   else {"control_port": control})
+        return instance.socks_port, {"control_port": instance.control_port,
+                                     "cookie_path": str(instance.cookie_path)}
+
+    def _tor_port(self) -> int | None:
+        """SOCKS port of the instance the browser and icon drainer should use."""
+        return self._browser_target()[0]
+
+    def _tor_ok(self) -> bool:
+        if self.tor_pool is not None:
+            return self.tor_pool.any_healthy()
+        return tor_ok_light(self.session, self._probe_hosts,
+                            control_port=control_port_for(self.tor_port))
+
+    def _wait_for_tor(self) -> bool:
+        if self.tor_pool is None:
+            return wait_for_tor_light(self.session, deadline=self.deadline,
+                                      references=self._probe_hosts)
+        wait = 30.0
+        while not stop_event.is_set():
+            if self.deadline is not None and time.time() >= self.deadline:
+                return False
+            if self.tor_pool.any_healthy():
+                logging.info("A managed Tor instance is healthy again, resuming.")
+                return True
+            stop_event.wait(wait)
+            wait = min(wait * 2, 300)
+            logging.warning("No managed Tor instance is healthy, next check in %.0fs", wait)
+        return False
 
     def _fail_host(self, host: str):
         self.db.mark_host_failure(host, time.time(), config.HOST_BACKOFF_BASE, config.HOST_BACKOFF_MAX)
@@ -830,10 +939,14 @@ class Crawl:
         return "tab crashed" in str(e).lower()
 
     def _browser_fetch(self, page: str) -> dict:
+        instance = self._browser_instance()
+        if instance is not None:
+            self.bstate["page_instance"] = instance
         d = self.bstate["driver"]
         self.bstate["pages"] += 1
         if d is None or not driver_alive(d) or self._browser_restart_due():
-            d = self.bstate["driver"] = restart_after_crash(d, page, self.tor_port)
+            port, control = self._browser_target(record=True)
+            d = self.bstate["driver"] = restart_after_crash(d, page, port, **control)
             self.bstate.update(pages=0, started=time.time(), crash_streak=0)
             if d is None:
                 return {"kind": "fatal"}
@@ -846,7 +959,8 @@ class Crawl:
             if stop_event.is_set():
                 return {"kind": "stopped"}
             if not driver_alive(d):
-                self.bstate["driver"] = restart_after_crash(d, page, self.tor_port)
+                port, control = self._browser_target(record=True)
+                self.bstate["driver"] = restart_after_crash(d, page, port, **control)
                 self.bstate.update(pages=0, started=time.time(), crash_streak=0)
                 return {"kind": "crash" if self.bstate["driver"] else "fatal"}
             if self._renderer_crash(e):
@@ -859,16 +973,18 @@ class Crawl:
                 if self.bstate["crash_streak"] >= config.BROWSER_WEDGE_RESTART:
                     logging.warning("Renderer crashed %d times in a row on %s; "
                                     "restarting the browser", self.bstate["crash_streak"], page)
-                    self.bstate["driver"] = restart_after_crash(d, page, self.tor_port)
+                    port, control = self._browser_target(record=True)
+                    self.bstate["driver"] = restart_after_crash(d, page, port, **control)
                     self.bstate.update(pages=0, started=time.time(), crash_streak=0)
                     return {"kind": "crash" if self.bstate["driver"] else "fatal"}
                 return {"kind": "crash"}
             reason = short_error(e)
             logging.debug("Full error for %s:\n%s", page, e)
             duration = time.monotonic() - started
-            if reason in config.TRANSIENT_REASONS and not tor_ok(d):
+            port, control = self._browser_target(record=True)
+            if reason in config.TRANSIENT_REASONS and not tor_ok(d, **control):
                 progress(Tag.NETFAIL, page, "tor-down", level=logging.WARNING)
-                if not wait_for_tor(d):
+                if not wait_for_tor(d, **control):
                     return {"kind": "fatal", "reason": reason, "duration": duration}
                 return {"kind": "tor_down", "reason": reason, "duration": duration}
             return {"kind": "error", "reason": reason, "duration": duration}
@@ -877,12 +993,20 @@ class Crawl:
             if self.detect_captchas:
                 wait_for_js_challenge(d, page, responses=responses)
             current_url, title = d.current_url, d.title
+            if (not current_url.startswith("chrome-error://")
+                    and not is_v3_onion(urlparse(current_url).hostname or "")):
+                # A hostile onion redirected the browser off the onion network.
+                # The requests already happened (through Tor), but nothing of the
+                # clearnet page is parsed or stored.
+                return {"kind": "off_onion", "url": current_url,
+                        "duration": time.monotonic() - started}
             html = d.page_source
             responses += drain_network_log(d)
         except WebDriverException:
             if stop_event.is_set():
                 return {"kind": "stopped"}
-            self.bstate["driver"] = restart_after_crash(d, page, self.tor_port)
+            port, control = self._browser_target(record=True)
+            self.bstate["driver"] = restart_after_crash(d, page, port, **control)
             return {"kind": "crash" if self.bstate["driver"] else "fatal"}
         duration = time.monotonic() - started
         if current_url.startswith("chrome-error://"):
@@ -910,6 +1034,10 @@ class Crawl:
             if job is None:
                 return
             item, captcha_recorded = job
+            self.bstate.pop("page_instance", None)  # never inherit the previous page's telemetry
+            driver = self.bstate.get("driver")
+            if driver is not None:
+                take_reload_request(driver)  # drop a stale reload flag from an earlier page
             try:
                 if stop_event.is_set():
                     out = {"kind": "stopped"}
@@ -922,13 +1050,17 @@ class Crawl:
                 out = {"kind": "error", "reason": type(e).__name__, "duration": 0.0}
             if out["kind"] != "crash":
                 self.bstate["crash_streak"] = 0  # a healthy page breaks the streak
+            instance = self.bstate.get("page_instance")
+            if instance is not None:
+                out["tor_instance"] = instance.label
+                out["tor_transport"] = instance.transport
             self.browser_results.put((item, captcha_recorded, out))
 
     def _send_to_browser(self, item, captcha_recorded: bool):
         if self.bstate["thread"] is None:
-            self.bstate["thread"] = threading.Thread(target=self._browser_loop,
-                                                     name="browser", daemon=True)
-            self.bstate["thread"].start()
+            thread = self.bstate["thread"] = threading.Thread(
+                target=self._browser_loop, name="browser", daemon=True)
+            thread.start()
         self.in_browser.add(item[2])
         self.active_hosts.add(item[2])
         self.browser_jobs.put((item, captcha_recorded))
@@ -957,10 +1089,13 @@ class Crawl:
     def _handle_browser(self, item, captcha_recorded: bool, out: dict):
         fid, scheme, host, path, depth, page = item
         kind = out["kind"]
+        tor_instance = out.get("tor_instance")
+        tor_transport = out.get("tor_transport")
         if kind in ("stopped", "fatal"):
             # Not a verdict on the page: kept pending for the next run, with no
             # line per page (a stop or a dead browser would print one per queued page).
             self.db.set_state(fid, State.PENDING)
+            self.db.reset_browser_tried(fid)  # no browser verdict was reached
             if kind == "fatal" and not self.bstate["fatal"]:
                 logging.error("The browser tier cannot reach Tor any more, stopping. "
                               "Pending URLs are kept.")
@@ -972,19 +1107,24 @@ class Crawl:
                 self._mark_failed(item, "skipped", "browser-crash")
             else:
                 self.db.set_state(fid, State.PENDING)
+                self.db.reset_browser_tried(fid)  # allow the retry to use the browser again
             return
         if kind == "chrome_error":
             self._fail_host(host)
             self._mark_failed(item, "skipped", "chrome-error")
             return
+        if kind == "off_onion":
+            return self._mark_failed(item, "skipped", "off-onion")
         if kind in ("error", "tor_down"):
             reason = out.get("reason", "")
             self.db.record_fetch(fid, "browser", None, reason, time.time())
             self.db.log_attempt(self.run_id, fid, "browser", None, reason,
-                                out.get("duration", 0.0))
+                                out.get("duration", 0.0),
+                                tor_instance=tor_instance, tor_transport=tor_transport)
             if kind == "tor_down":
                 progress(Tag.NETFAIL, page, "tor-down")
                 self.db.set_state(fid, State.PENDING)  # Tor recovered: not counted as a retry
+                self.db.reset_browser_tried(fid)
                 return
             if reason in config.TRANSIENT_REASONS:
                 failures = self.db.bump_retry(fid)
@@ -1007,14 +1147,16 @@ class Crawl:
         if challenge:
             reason = f"captcha:{challenge.kind}"
             self.db.record_fetch(fid, "browser", status, reason, time.time())
-            self.db.log_attempt(self.run_id, fid, "browser", status, reason, out["duration"])
+            self.db.log_attempt(self.run_id, fid, "browser", status, reason, out["duration"],
+                                tor_instance=tor_instance, tor_transport=tor_transport)
             self.db.mark_captcha(fid, challenge.kind, challenge.signals, "browser", self.run_id,
                                  context=context_of(html, challenge))
             self._fail_captcha(host)
             progress(Tag.CAPTCHA, page, f"{challenge.kind}:blocked")
             return
         self.db.record_fetch(fid, "browser", status, None, time.time())
-        self.db.log_attempt(self.run_id, fid, "browser", status, None, out["duration"])
+        self.db.log_attempt(self.run_id, fid, "browser", status, None, out["duration"],
+                            tor_instance=tor_instance, tor_transport=tor_transport)
         self._finish(item, PageData(out["url"], html, out["responses"],
                                     (out["title"] or "").strip() or None, "browser", links,
                                     out["anchors"]))
@@ -1052,7 +1194,8 @@ class Crawl:
             self.db.record_fetch(fid, "light", light.status_code, error, time.time(),
                                  headers=light.headers)
             self.db.log_attempt(self.run_id, fid, "light", light.status_code, error,
-                                light.duration)
+                                light.duration, tor_instance=light.tor_instance,
+                                tor_transport=light.tor_transport)
             if challenge and (not challenge.browser_can_clear or self.light_only):
                 self.db.mark_captcha(fid, challenge.kind, challenge.signals, "light", self.run_id,
                                      context=context_of(light.html, challenge))
@@ -1114,16 +1257,19 @@ class Crawl:
             self.tor_ok_at = time.time()  # a precise onion reply proves Tor works
         if light.error in config.ONION_PRIVATE_ERRORS:
             return self._mark_failed(item, "skipped", light.error)  # the service is up
+        # A 0xF0 after a long wait may be Tor giving up on the descriptor lookup,
+        # not proof that the service is gone. Fast 0xF0 keeps the definitive path.
+        slow_offline = (light.error == Onion.OFFLINE
+                        and light.duration >= config.SLOW_ONION_OFFLINE)
         if time.time() < self.outage_grace_until and not light.error.startswith(Onion.PREFIX):
             self.db.set_state(fid, State.PENDING)  # fetched while Tor was down
             return "done"
         if time.time() - self.tor_ok_at > config.TOR_RECHECK_INTERVAL:
-            if not tor_ok_light(self.session, self._probe_hosts):
+            if not self._tor_ok():
                 progress(Tag.NETFAIL, page, "tor-down", level=logging.WARNING)
                 self.db.set_state(fid, State.PENDING)  # not counted as a failure
                 self.db.commit()
-                if not wait_for_tor_light(self.session, deadline=self.deadline,
-                                          references=self._probe_hosts):
+                if not self._wait_for_tor():
                     logging.error("Tor did not recover, stopping. Pending URLs are kept.")
                     return "abort"
                 self.tor_ok_at = time.time()
@@ -1132,13 +1278,14 @@ class Crawl:
                 self.outage_grace_until = self.tor_ok_at + config.LIGHT_CONNECT_TIMEOUT + config.LIGHT_TIMEOUT
                 return "done"
             self.tor_ok_at = time.time()
-        if light.error in config.NETWORK_ERRORS:
+        if light.error in config.NETWORK_ERRORS or slow_offline:
             # One timeout proves little on Tor: the circuit, the rendezvous or our
             # own Tor may be at fault, and most such hosts answer on a later try.
             failures = self.db.bump_retry(fid)
             if failures <= len(config.NETWORK_RETRY_DELAYS):
                 delay = config.NETWORK_RETRY_DELAYS[failures - 1]
-                progress(Tag.RETRY, page, f"{light.error} {failures}/{len(config.NETWORK_RETRY_DELAYS)}")
+                detail = f"{light.error} slow" if slow_offline else light.error
+                progress(Tag.RETRY, page, f"{detail} {failures}/{len(config.NETWORK_RETRY_DELAYS)}")
                 self.db.set_state(fid, State.PENDING)
                 self._hold_host(host, delay)
                 return "done"

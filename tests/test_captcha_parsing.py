@@ -81,6 +81,16 @@ class TestCaptcha(unittest.TestCase):
         self.assertFalse(captcha.is_readable(page, 2))  # too few links
         self.assertLess(captcha.visible_text_length("<script>" + "x" * 900 + "</script>"), 10)
 
+    def test_visible_text_skips_markup_and_stays_linear(self):
+        self.assertEqual(parsing.visible_text("<p>a<br>b</p><script>x</script>"), "a b")
+        self.assertEqual(parsing.visible_text("<head><title>t</title></head><body>hi"), "hi")
+        # Unclosed tags made the old regex scan to the end for every opener
+        # (quadratic: a crawled page could stall the crawl). Keep it linear.
+        html = "<script>" * 50000
+        started = time.monotonic()
+        self.assertEqual(parsing.visible_text(html), "")
+        self.assertLess(time.monotonic() - started, 2.0)
+
     def test_proof_of_work_prose_is_not_a_challenge(self):
         self.assertIsNone(captcha.detect_captcha(
             "<p>Bitcoin uses proof of work; proof-of-work mining explained.</p>"))

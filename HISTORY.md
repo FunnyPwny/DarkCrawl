@@ -62,3 +62,41 @@ fetched and stored images of newly flagged hosts are dropped.
   never solves, never fills or submits a form, never creates or reuses an account).
 - Added `LICENSE` (MIT) and `tests/test_docs.py`, which fails the suite when a
   documented flag, category, method, API route, test name or relative link drifts.
+
+## 2026-12-09 — managed Tor, bridge diagnostics and a review pass (v3.3.0)
+
+- **Managed Tor** (`tor_manager.py`): the crawler can now start its own Tor
+  processes, each with its own `DataDirectory`, SOCKS port, control port and
+  bridge, instead of depending on the system daemon. No root, no `/etc/tor`
+  edits, no AppArmor friction. New flags: `--tor-mode {auto,external,managed}`,
+  `--tor-config`, `--tor-instances`, `--tor-check`.
+- **Bridge list**: `tor_bridges.toml` (template `tor_bridges.example.toml`,
+  mode 0600, git-ignored) holds the bridge lines; duplicate lines are ignored
+  unless `allow_duplicate_bridges = true`. Bridge lines are never logged, stored
+  or served.
+- **Transport diagnostics**: `--tor-check` asks the pluggable transport which of
+  `obfs4`, `snowflake`, `meek_lite` and `webtunnel` it supports, bootstraps each
+  bridge and reports `OK`/`FAIL`/`SKIP` with the stalled bootstrap phase and a
+  one-line hint. Candidates run in parallel, so the check costs about one
+  bootstrap timeout instead of one per bridge. Pool startup is parallel too.
+- **Pool integration**: workers keep one session per thread and Tor instance,
+  the browser follows a healthy instance, a background health loop restarts
+  dead instances with backoff, and `tor_status.json` (no secrets) feeds a new
+  `/api/tor` explorer endpoint and Fetch-health panel. `fetch_attempts` gained
+  nullable `tor_instance`/`tor_transport` columns (in-place migration).
+- **Defaults**: `MAX_DEPTH` is now 10 (the frontier stays finishable), a bridged
+  pool uses `TOR_BRIDGE_PREFETCH = 3` per worker, and a slow `onion:offline`
+  (>= 30 s) is retried as an HSDir timeout instead of parking a live host.
+- **Shutdown**: Ctrl+C during a 1–2 minute Tor bootstrap now cancels within
+  about half a second (exit 130) and stops every instance it started;
+  `Database.close()` runs `PRAGMA optimize` instead of a full `ANALYZE`.
+- **Review fixes**: linear `visible_text` (a hostile page could stall the crawl
+  for minutes), spreadsheet-formula neutralisation in CSV exports, `/etc/tor`
+  masked inside the browser sandbox, `SE_CHROMEDRIVER` can no longer bypass the
+  sandbox, WAL-safe compaction backup, graph snapshot invalidated by triage
+  changes, streamed search-index anchors, browser tier refuses off-onion main
+  documents, control-port shortcut tied to the SOCKS port, cross-process
+  `page_id` race, bounded caches, and a batch of smaller robustness fixes.
+- **Tests**: 284 offline tests across 11 modules; `test_tor` covers bridge
+  config validation, the PT probe, torrc generation, parallel startup and
+  cancellation. `mypy` baseline is 25 known errors.

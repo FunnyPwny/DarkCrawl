@@ -92,11 +92,17 @@ def load_engines(path) -> list[Engine]:
         for key in ("name", "home", "query"):
             if key not in raw:
                 raise ValueError(f"{path}: engine #{i} is missing {key!r}")
+        try:
+            stride = int(raw.get("page_stride", 1))
+            min_query_len = int(raw.get("min_query_len", 1))
+        except (TypeError, ValueError):
+            raise ValueError(f"{path}: engine {raw['name']!r} has a non-numeric "
+                             "page_stride/min_query_len") from None
         eng = Engine(
             name=str(raw["name"]), home=str(raw["home"]), query=str(raw["query"]),
             page_url=str(raw["page_url"]) if raw.get("page_url") else None,
-            page_stride=int(raw.get("page_stride", 1)),
-            min_query_len=int(raw.get("min_query_len", 1)),
+            page_stride=stride,
+            min_query_len=min_query_len,
         )
         if eng.page_stride < 1 or eng.min_query_len < 1:
             raise ValueError(f"{path}: engine {eng.name!r} has a negative stride/min_query_len")

@@ -43,7 +43,7 @@ CONTENT_TYPES = {".html": "text/html", ".js": "text/javascript",
 API_TTL = {
     "/api/stats": 15, "/api/hosts": 5, "/api/host": 10, "/api/run": 10,
     "/api/runs": 15, "/api/activity": 30, "/api/growth": 30, "/api/errors": 30,
-    "/api/latency": 30, "/api/health": 15, "/api/captchas": 30,
+    "/api/latency": 30, "/api/health": 15, "/api/captchas": 30, "/api/tor": 15,
     "/api/clones": 60, "/api/langs": 60, "/api/categories": 30, "/api/operators": 30,
     "/api/changes": 30, "/api/identifiers": 10, "/api/identifier": 10,
     "/api/successors": 60, "/api/search": 5,
@@ -82,6 +82,7 @@ class ResponseCache:
             with self._lock:
                 if len(self._entries) > 512:
                     self._entries.clear()
+                    self._key_locks.clear()  # both are bounded together
                 self._entries[key] = (time.monotonic(), value)
             return value
 
@@ -270,9 +271,9 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json({"building": True, **cache.status(),
                                    "error": "graph snapshot is still building"}, 503)
         # Slicing a big view (up to 20k hosts / 100k edges) costs seconds, so the
-        # encoded body is cached briefly per (snapshot, query); id(snap) in the
-        # key means a rebuilt snapshot never serves stale slices.
-        key = f"g{id(snap)}:{path}?" + "&".join(f"{k}={v}" for k, v in sorted(qs.items()))
+        # encoded body is cached briefly per (snapshot, query); the build time in
+        # the key means a rebuilt snapshot never serves stale slices.
+        key = f"g{snap.built_at}:{path}?" + "&".join(f"{k}={v}" for k, v in sorted(qs.items()))
         status, body = self.server.responses.get(key, 10,
                                                  lambda: self._graph_compute(snap, path, qs))
         self.send_body(body, "application/json; charset=utf-8", status)
@@ -381,7 +382,7 @@ class Handler(BaseHTTPRequestHandler):
                     "/api/runs": store.runs_overview, "/api/activity": store.activity_series,
                     "/api/growth": store.growth_series, "/api/errors": store.top_errors,
                     "/api/latency": store.latency_stats, "/api/health": store.health_stats,
-                    "/api/captchas": store.captcha_stats,
+                    "/api/captchas": store.captcha_stats, "/api/tor": store.tor_stats,
                 }[path](db)
         finally:
             db.close()
@@ -406,8 +407,9 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         # Downloaded, not rendered here: the report carries its own <style>.
+        base = domain.split(".")[0] if is_v3_onion(domain) else "host"
         self.send_header("Content-Disposition",
-                         f'attachment; filename="report-{domain.split(".")[0][:16]}.html"')
+                         f'attachment; filename="report-{base[:16]}.html"')
         self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
@@ -476,6 +478,8 @@ def main(argv=None):
     httpd.graph = GraphCache(lambda: store.ReadOnlyDatabase(db_path), args.graph_refresh)
     httpd.allowed_hosts = {f"{h}:{args.port}" for h in
                            ("127.0.0.1", "localhost", "[::1]", args.host.lower())}
+    if args.port in (80, 443):  # browsers omit the default port from Host
+        httpd.allowed_hosts |= {"127.0.0.1", "localhost", "[::1]", args.host.lower()}
     httpd.search = SearchIndex(db_path, Path(args.search_index) if args.search_index
                                else default_search_path(db_path), args.search_refresh)
     httpd.graph.start()

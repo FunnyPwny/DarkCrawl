@@ -91,6 +91,10 @@ def snapshot_exports(paths, directory: str):
         name = os.path.basename(path)
         stem, ext = os.path.splitext(name)
         archived = os.path.join(directory, f"{stem}-{stamp}{ext}")
+        suffix = 1
+        while os.path.exists(archived):  # two runs in the same second must not overwrite
+            archived = os.path.join(directory, f"{stem}-{stamp}-{suffix}{ext}")
+            suffix += 1
         shutil.copy2(path, archived)
         link = os.path.join(latest_dir, name)
         try:

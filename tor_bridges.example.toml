@@ -1,0 +1,42 @@
+# DarkCrawl bridge configuration for managed Tor instances.
+#
+# Copy this file to tor_bridges.toml next to the crawl database (or pass
+# --tor-config FILE), then replace the placeholder bridge lines with your own.
+# The file contains private bridge certificates: keep it mode 0600.
+#
+#   chmod 600 tor_bridges.toml
+#   python -m darkcrawl --tor-check
+#   python -m darkcrawl --tor-mode managed --tor-instances 2 --workers 20 ...
+#
+# Supported transports: obfs4, snowflake, meek_lite, webtunnel.
+# "meek" is accepted as an alias for "meek_lite".
+#
+# Instances are started in `prefer` order; each gets its own DataDirectory and
+# SOCKS/control port. Two instances on the same bridge line are ignored.
+
+instances = 2
+bootstrap_timeout = 120
+# Usually pointless: two Tor processes on the same bridge isolate circuits but
+# do not add bridge capacity. Kept as an explicit opt-in for experiments.
+allow_duplicate_bridges = false
+
+# First working transport wins. Remove a line to deprioritise it.
+prefer = ["obfs4", "snowflake", "meek_lite"]
+
+[[bridges]]
+transport = "obfs4"
+label = "private-vps"
+# Replace with a real line from your bridge provider:
+# obfs4 <IP>:<PORT> <FINGERPRINT> cert=<CERT> iat-mode=0
+line = "obfs4 203.0.113.10:443 0123456789ABCDEF0123456789ABCDEF01234567 cert=PLACEHOLDER iat-mode=0"
+
+[[bridges]]
+transport = "snowflake"
+label = "snowflake-public"
+# snowflake is a public rendezvous transport; this line needs no secret.
+line = "snowflake 192.0.2.3:80 2B280B23E1107BB62ABFC40DDCC8824814F80A72 fingerprint=2B280B23E1107BB62ABFC40DDCC8824814F80A72 url=https://snowflake-broker.torproject.net/ fronts=www.google.com,www.phpmyadmin.net ice=stun:stun.l.google.com:19302,stun:stun.antisip.com:3478,stun:stun.epygi.com:3478 utls-imitate=hellorandomizedalpn"
+
+[[bridges]]
+transport = "meek_lite"
+label = "meek-cdn"
+line = "meek_lite 192.0.2.20:80 url=https://1603026938.rsc.cdn77.org front=www.phpmyadmin.net utls=HelloRandomizedALPN"

@@ -9,8 +9,8 @@ from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
 
+from . import __version__, config
 from . import analyst as analyst_db
-from . import config
 from .browser import quit_driver
 from .categorize import CATEGORIES, categorize
 from .console import emit
@@ -36,7 +36,7 @@ from .exporters import (
     snapshot_exports,
 )
 from .fetch import make_session
-from .runtime import request_stop
+from .runtime import request_stop, stop_event
 from .seed_search import default_engines_file, load_engines, run_seeder, state_path_for
 from .urls import parse_seed
 
@@ -74,7 +74,10 @@ def _parse_when(text: str) -> float:
 # differs from the defaults, --search-seeds runs standalone (seed and exit).
 _SEED_ONLY_FLAGS = {"search_seeds", "search_seeds_full", "search_seeds_max_pages",
                     "search_seeds_max_new", "search_engines", "path", "analyst_db",
-                    "debug", "quiet", "color", "config"}
+                    "debug", "quiet", "color", "config",
+                    # Tor settings configure the invocation, not the crawl intent:
+                    # seeding with --tor-mode managed must still exit after seeding.
+                    "tor_port", "tor_mode", "tor_config", "tor_instances"}
 
 
 def _wants_crawl(args) -> bool:
@@ -140,6 +143,21 @@ def parse_args(argv: list | None = None):
                         help=f"Local Tor SOCKS port (default: {config.TOR_SOCKS_PORT}, the system "
                              "tor daemon; Tor Browser uses 9150). Also settable via "
                              "DARKCRAWL_TOR_PORT.")
+    parser.add_argument("--tor-mode", choices=("external", "managed", "auto"), default="auto",
+                        help="external: use the daemon on --tor-port. managed: start Tor "
+                             "instances from --tor-config. auto (default): use the external "
+                             "daemon when it is healthy, else start managed instances.")
+    parser.add_argument("--tor-config", metavar="FILE", default=None,
+                        help="Bridge TOML for managed Tor (default: tor_bridges.toml next to "
+                             "the database, then the current directory). See "
+                             "tor_bridges.example.toml.")
+    parser.add_argument("--tor-instances", type=int, default=None, metavar="N",
+                        help="Managed Tor processes to start (default: the bridge file's "
+                             "instances value, else TOR_INSTANCES = 2). Each instance needs "
+                             "a distinct bridge.")
+    parser.add_argument("--tor-check", action="store_true",
+                        help="Probe the pluggable transports and bootstrap each configured "
+                             "bridge, print a report and exit (no crawl).")
     parser.add_argument("--browser-sandbox", choices=("auto", "on", "off"), default="auto",
                         help="Run the browser tier inside a bubblewrap sandbox that hides your "
                              "files, other processes and the session bus from crawled pages. "
@@ -335,6 +353,102 @@ def _add_watches(args, analyst_path: Path) -> None:
         an.close()
 
 
+def _prepare_tor(args, db: Database, session, allow_browser: bool = True):
+    """Pick external vs managed Tor. Returns (pool, session, socks_port) or None port."""
+    from .fetch import control_port_for, tor_ok_light
+    from .tor_manager import BridgeConfigError, TorError, TorPool, load_bridge_config
+
+    mode = args.tor_mode
+    bridge_cfg = None
+    if mode in ("managed", "auto"):
+        try:
+            bridge_cfg = load_bridge_config(args.tor_config, db_path=args.path)
+        except BridgeConfigError as e:
+            if mode == "managed":
+                logging.error("%s", e)
+                return None, None, None
+            logging.warning("%s", e)
+
+    if mode == "auto":
+        if tor_ok_light(session, references=lambda: reference_hosts(db),
+                        control_port=control_port_for(args.tor_port)):
+            mode = "external"
+        elif bridge_cfg is not None:
+            logging.warning("Tor: external daemon on 127.0.0.1:%d is not reachable; "
+                            "starting managed instances.", args.tor_port)
+            mode = "managed"
+        else:
+            logging.error("Tor is not reachable on 127.0.0.1:%d and no bridge config was "
+                          "found (tor_bridges.toml; see tor_bridges.example.toml).",
+                          args.tor_port)
+            return None, None, None
+
+    if mode == "managed":
+        if bridge_cfg is None:
+            logging.error("--tor-mode managed needs --tor-config FILE "
+                          "(see tor_bridges.example.toml).")
+            return None, None, None
+        status_path = Path(str(args.path)).expanduser().parent / "tor_status.json"
+        wanted = args.tor_instances or bridge_cfg.instances
+        logging.info("Tor: bootstrapping up to %d instance(s) from %s (%d bridge(s): %s); "
+                     "this can take 1-2 minutes...", wanted, bridge_cfg.source,
+                     len(bridge_cfg.bridges), ", ".join(bridge_cfg.transports()))
+        try:
+            pool = TorPool(bridge_cfg, count=args.tor_instances,
+                           status_path=status_path).start()
+        except TorError as e:
+            if stop_event.is_set():
+                logging.info("Stopped during Tor bootstrap.")
+            else:
+                logging.error("Could not start a managed Tor instance: %s", e)
+            return None, None, None
+        primary = pool.primary
+        if primary is None:  # start() raises instead; keeps the type narrow
+            pool.stop()
+            logging.error("Could not start a managed Tor instance.")
+            return None, None, None
+        port = primary.socks_port
+        logging.info("Tor: %d managed instance(s) ready (%s); primary SOCKS 127.0.0.1:%d",
+                     len(pool.instances),
+                     ", ".join(sorted({i.transport for i in pool.instances})), port)
+        if len(pool.instances) < wanted:
+            logging.warning("Tor: only %d of %d requested instance(s) bootstrapped.",
+                            len(pool.instances), wanted)
+        if args.workers > 10 * len(pool.instances):
+            logging.warning("--workers %d over %d bridge(s) is %d per bridge; bridged "
+                            "circuits prefer at most 10-12 each.",
+                            args.workers, len(pool.instances),
+                            args.workers // len(pool.instances))
+        return pool, make_session(port), port
+
+    if not ensure_tor(session, allow_browser=allow_browser and not args.light_only,
+                      tor_port=args.tor_port, references=lambda: reference_hosts(db)):
+        logging.error("Tor is not reachable, aborting.")
+        return None, None, None
+    logging.info("Tor: external daemon ready on 127.0.0.1:%d.", args.tor_port)
+    return None, session, args.tor_port
+
+
+def _ensure_tor_ready(args, db, allow_browser: bool = True):
+    """Prepare Tor once per invocation and reuse it (seeding, crawl, icons).
+
+    Returns ``(session, socks_port)``, or ``(None, None)`` when Tor cannot be
+    reached. A managed pool is attached to ``args`` and stopped by ``main()``.
+    """
+    if getattr(args, "tor_ready", False):
+        return args.tor_session, args.tor_port
+    session = make_session(args.tor_port)
+    pool, session, port = _prepare_tor(args, db, session, allow_browser=allow_browser)
+    if port is None:
+        return None, None
+    if pool is not None:
+        args.tor_pool = pool
+        args.tor_port = port
+    args.tor_session = session
+    args.tor_ready = True
+    return session, port
+
+
 def _run_crawl(args, db: Database, analyst_path: Path, driver) -> tuple[int | None, object]:
     """Check Tor, then crawl. Returns (exit code or None to go on, browser driver)."""
     if args.targets:
@@ -349,11 +463,18 @@ def _run_crawl(args, db: Database, analyst_path: Path, driver) -> tuple[int | No
     if args.browser_sandbox == "on" and browser.bwrap_path() is None:
         logging.error("--browser-sandbox on, but bubblewrap (bwrap) is not installed.")
         return 1, driver
-    session = make_session(args.tor_port)
-    if not ensure_tor(session, allow_browser=not args.light_only,
-                      tor_port=args.tor_port, references=lambda: reference_hosts(db)):
-        logging.error("Tor is not reachable, aborting.")
-        return 1, driver
+    logging.info("Runtime: browser tier %s · sandbox %s · CAPTCHA detection %s · "
+                 "inline icons %s",
+                 "off" if args.light_only else ("only" if args.no_light else "on"),
+                 args.browser_sandbox,
+                 "off" if args.no_captcha_detection else "on",
+                 "off" if config.ICON_INLINE_SECONDS == 0
+                 else f"every {config.ICON_INLINE_SECONDS:.0f}s")
+
+    session, tor_port = _ensure_tor_ready(args, db)
+    if tor_port is None:
+        return (130 if stop_event.is_set() else 1), driver
+    tor_pool = getattr(args, "tor_pool", None)
 
     from .fetch import extended_errors_enabled
     if extended_errors_enabled(session):
@@ -362,8 +483,8 @@ def _run_crawl(args, db: Database, analyst_path: Path, driver) -> tuple[int | No
     else:
         logging.warning("Tor does not report why onion connections fail, so an offline "
                         "site and a slow one look alike (both retried for ~14 h). Add "
-                        "'SocksPort %d ExtendedErrors' to /etc/tor/torrc and restart tor.",
-                        args.tor_port)
+                        "'SocksPort %d ExtendedErrors' to torrc and restart Tor.",
+                        tor_port)
     run_id = db.start_run(args.targets)
     db.commit()
     try:
@@ -374,10 +495,11 @@ def _run_crawl(args, db: Database, analyst_path: Path, driver) -> tuple[int | No
             workers=max(1, args.workers), host_cooldown=args.host_cooldown,
             strategy=args.strategy, max_per_pattern=args.max_per_pattern,
             run_id=run_id, detect_captchas=not args.no_captcha_detection,
-            light_only=args.light_only, tor_port=args.tor_port,
+            light_only=args.light_only, tor_port=tor_port,
             analyst_path=analyst_path, watch_recheck_hours=args.watch_recheck,
             triage_every_hours=args.triage_every, search_seeds_every=args.search_seeds_every,
             engines_file=args.search_engines or default_engines_file(args.path),
+            tor_pool=tor_pool,
         )
         summary = db.stats()
     except BaseException as e:
@@ -388,6 +510,7 @@ def _run_crawl(args, db: Database, analyst_path: Path, driver) -> tuple[int | No
     db.commit()
     logging.info("Database now holds %d distinct link targets", db.count_linked_pages())
     return None, driver
+
 
 
 def _print_seed_summary(summary: dict) -> None:
@@ -442,13 +565,12 @@ def _fetch_icons(args, db: Database) -> int | None:
     from .icons import refresh_icons
     # A crawl holds the write lock in batches: wait for it, rather than fail.
     db.conn.execute("PRAGMA busy_timeout=60000")
-    session = make_session(args.tor_port)
-    if not ensure_tor(session, allow_browser=False, tor_port=args.tor_port,
-                      references=lambda: reference_hosts(db)):
+    session, tor_port = _ensure_tor_ready(args, db, allow_browser=False)
+    if session is None:
         logging.error("Tor is not reachable, icons not fetched.")
         return 1
     try:
-        counts = refresh_icons(db, tor_port=args.tor_port, workers=args.icons_workers,
+        counts = refresh_icons(db, tor_port=tor_port, workers=args.icons_workers,
                                limit=args.icons_limit)
     except RuntimeError as e:
         logging.error(str(e))
@@ -487,7 +609,11 @@ def _write_report(args, db: Database, analyst_path: Path) -> int | None:
     finally:
         an.close()
     out = args.output or f"report-{args.report.split('.')[0][:16]}.html"
-    Path(out).write_text(page, encoding="utf-8")
+    try:
+        Path(out).write_text(page, encoding="utf-8")
+    except OSError as e:
+        logging.error("Could not write the report to %s: %s", out, e)
+        return 2
     emit("INFO", f"Wrote {out}", "ok")
     return None
 
@@ -517,10 +643,73 @@ def _export_all(args, db: Database) -> None:
         snapshot_exports(written, args.snapshot_dir)
 
 
+def _startup_banner(args, crawling: bool = True, read_only: bool = False) -> None:
+    """Print what this invocation is about to do, before the slow parts."""
+    logging.info("DarkCrawl %s · database %s · settings %s", __version__, args.path,
+                 args.config or "built-in defaults")
+    if not crawling:
+        logging.info("Mode: %s", "read-only or auxiliary request (no crawl)" if read_only
+                     else "no crawl (nothing pending)")
+        return
+    tier = ("browser-only" if args.no_light
+            else "light-only" if args.light_only else "light+browser")
+    logging.info("Crawl: %d worker(s) · %s · strategy %s · depth %s · max hours %s · "
+                 "host cooldown %ss", max(1, args.workers), tier, args.strategy,
+                 args.max_depth or "unlimited", args.max_hours or "none",
+                 args.host_cooldown)
+    if args.tor_mode == "managed":
+        tor_line = f"Tor: mode managed · bridges from {args.tor_config or 'tor_bridges.toml'}"
+    elif args.tor_mode == "external":
+        tor_line = f"Tor: mode external · SOCKS 127.0.0.1:{args.tor_port}"
+    else:
+        tor_line = (f"Tor: mode auto · external SOCKS 127.0.0.1:{args.tor_port} "
+                    "(managed bridges if it fails)")
+    logging.info("%s%s", tor_line, " · browser tier off" if args.light_only else "")
+    if args.targets:
+        logging.info("Targets: %d starting URL(s)", len(args.targets))
+    else:
+        logging.info("Targets: none (resuming the database frontier)")
+
+
+def _run_tor_check(args) -> int:
+    """``--tor-check``: probe transports and bootstrap every configured bridge."""
+    from .tor_manager import (
+        BridgeConfigError,
+        format_doctor_report,
+        load_bridge_config,
+        probe_transports,
+        run_doctor,
+    )
+    try:
+        cfg = load_bridge_config(args.tor_config, db_path=args.path)
+    except BridgeConfigError as e:
+        print(f"Invalid bridge config: {e}", file=sys.stderr)
+        return 2
+    if cfg is None:
+        probe = probe_transports()
+        transports = ", ".join(sorted(probe.get("transports") or {})) or (
+            probe.get("error") or "none")
+        version = f" {probe['version']}" if probe.get("version") else ""
+        print("Tor transport check")
+        print(f"  binary : {Path(probe['binary']).name}{version} ({transports})")
+        print("  no bridge config found (tor_bridges.toml); nothing to bootstrap")
+        return 1
+    try:
+        report = run_doctor(cfg, timeout=cfg.bootstrap_timeout, include_direct=True)
+    except KeyboardInterrupt:
+        print("Stopped.", file=sys.stderr)
+        return 130
+    print(format_doctor_report(report))
+    return 0 if report.ok else 1
+
+
 def main(argv: list | None = None) -> int:
     args = parse_args(argv)
     setup_logging(args.debug, args.quiet, args.color)
     signal.signal(signal.SIGINT, request_stop)
+
+    if args.tor_check:
+        return _run_tor_check(args)
 
     for target in args.targets:
         try:
@@ -550,9 +739,8 @@ def main(argv: list | None = None) -> int:
             except (ValueError, OSError) as e:
                 logging.error("Bad engine file %s: %s", engines_file, e)
                 return 2
-            session = make_session(args.tor_port)
-            if not ensure_tor(session, allow_browser=False, tor_port=args.tor_port,
-                              references=lambda: reference_hosts(db)):
+            session, _ = _ensure_tor_ready(args, db, allow_browser=False)
+            if session is None:
                 return 2
             terms = (None if args.search_seeds == "letters"
                      else [t.strip() for t in args.search_seeds.split(",") if t.strip()])
@@ -569,6 +757,7 @@ def main(argv: list | None = None) -> int:
             if not (_wants_crawl(args) or read_only):
                 return 0  # standalone seeding run: queue the seeds and exit
         should_crawl = bool(args.targets) or (not read_only and db.has_pending())
+        _startup_banner(args, crawling=should_crawl, read_only=read_only)
         if not should_crawl and not read_only:
             logging.info("Nothing to do: no targets given and no pending URLs in the database.")
             return 0
@@ -601,6 +790,9 @@ def main(argv: list | None = None) -> int:
         logging.warning("Forced stop. Pending URLs are kept for the next run.")
         return 130
     finally:
+        tor_pool = getattr(args, "tor_pool", None)
+        if tor_pool is not None:
+            tor_pool.stop()
         quit_driver(driver)
         db.close()
 

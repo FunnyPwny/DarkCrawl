@@ -116,19 +116,18 @@ def build(db_path, out_path) -> dict:
         idents = defaultdict(list)
         for site, value in optional("SELECT site_id, value FROM identifiers"):
             idents[site].append(value)
-        anchor_rows = src.execute(
-            "SELECT DISTINCT dst_site_id, anchor FROM links WHERE anchor IS NOT NULL "
-            "AND anchor != '' AND src_site_id != dst_site_id").fetchall()
-        hosts = src.execute("SELECT id, domain, COALESCE(title, '') FROM wiki").fetchall()
-        src.close()  # release the crawl DB read snapshot before the slow index write
-        src = None
-
-        anchors = defaultdict(list)
-        for dst, anchor in anchor_rows:
+        anchors: dict = defaultdict(list)
+        # Stream the cursor instead of fetchall(): on a large crawl this table is
+        # tens of millions of rows and materialising it spikes memory.
+        for dst, anchor in src.execute(
+                "SELECT DISTINCT dst_site_id, anchor FROM links WHERE anchor IS NOT NULL "
+                "AND anchor != '' AND src_site_id != dst_site_id"):
             bucket = anchors[dst]
             if len(bucket) < ANCHORS_PER_HOST:
                 bucket.append(" ".join(anchor.split())[:ANCHOR_MAX_CHARS])
-        del anchor_rows
+        hosts = src.execute("SELECT id, domain, COALESCE(title, '') FROM wiki").fetchall()
+        src.close()  # release the crawl DB read snapshot before the slow index write
+        src = None  # type: ignore[assignment]  # closed above
 
         rows = 0
         for site, domain, title in hosts:
@@ -247,13 +246,17 @@ class SearchIndex:
     def status(self) -> dict:
         built_at = None
         if self.ready:
+            conn = None
             try:
                 conn = sqlite3.connect(self.index_path.resolve().as_uri() + "?mode=ro", uri=True,
                                        isolation_level=None)
-                built_at = conn.execute("SELECT value FROM meta WHERE key='built_at'").fetchone()[0]
-                conn.close()
+                row = conn.execute("SELECT value FROM meta WHERE key='built_at'").fetchone()
+                built_at = row[0] if row else None
             except sqlite3.Error:
                 pass
+            finally:
+                if conn is not None:
+                    conn.close()
         return {"ready": self.ready, "building": self.building, "error": self.error,
                 "built_at": built_at}
 

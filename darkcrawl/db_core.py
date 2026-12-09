@@ -2,7 +2,14 @@
 import sqlite3
 import threading
 
-from .db_schema import SCHEMA, SCHEME_CODES, StoreBase, locked, schema_complete
+from .db_schema import (
+    SCHEMA,
+    SCHEME_CODES,
+    StoreBase,
+    ensure_attempt_columns,
+    locked,
+    schema_complete,
+)
 
 
 class CoreStore(StoreBase):
@@ -25,9 +32,11 @@ class CoreStore(StoreBase):
         if not schema_complete(self.conn):
             self.conn.executescript(SCHEMA)
             self.conn.commit()
+        ensure_attempt_columns(self.conn)
         self.conn.execute("PRAGMA foreign_keys=ON")
         # Interrupted pages are requeued by crawl(), not here.
-        self.site_cache = {}  # domain -> wiki.id, avoids repeat upserts
+        self.site_cache: dict = {}  # domain -> wiki.id, avoids repeat upserts
+        self._closed = False
 
     @locked
     def commit(self):
@@ -35,12 +44,17 @@ class CoreStore(StoreBase):
 
     @locked
     def close(self):
+        if self._closed:
+            return
+        self._closed = True
         try:
             self.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
         except sqlite3.OperationalError:
             pass  # an open cursor may still hold a read lock; closing is enough
         try:
-            self.conn.execute("ANALYZE")
+            # PRAGMA optimize only ANALYZEs when the planner would benefit; a
+            # full ANALYZE on a multi-GB database made every shutdown slow.
+            self.conn.execute("PRAGMA optimize")
         except sqlite3.OperationalError:
             pass
         self.conn.commit()
@@ -179,8 +193,13 @@ class CoreStore(StoreBase):
             (site_id, scheme_code, path)).fetchone()
         if row:
             return row[0]
+        # Another writer process may insert the same page between the two
+        # statements: IGNORE + re-select instead of a UNIQUE IntegrityError.
+        self.conn.execute(
+            "INSERT OR IGNORE INTO pages (site_id, scheme, path) VALUES (?, ?, ?)",
+            (site_id, scheme_code, path))
         return self.conn.execute(
-            "INSERT INTO pages (site_id, scheme, path) VALUES (?, ?, ?) RETURNING id",
+            "SELECT id FROM pages WHERE site_id = ? AND scheme = ? AND path = ?",
             (site_id, scheme_code, path)).fetchone()[0]
 
     @locked
@@ -220,6 +239,12 @@ class CoreStore(StoreBase):
 
     @locked
     def site_id(self, domain: str, now: float) -> int:
-        if domain not in self.site_cache:
-            self.site_cache[domain] = self.upsert_site(domain, None, now)
-        return self.site_cache[domain]
+        cached = self.site_cache.get(domain)
+        if cached is not None:
+            return cached
+        sid = self.upsert_site(domain, None, now)
+        if len(self.site_cache) >= 200_000:
+            # Bounded: one entry per host ever seen would grow with the crawl.
+            self.site_cache.clear()
+        self.site_cache[domain] = sid
+        return sid

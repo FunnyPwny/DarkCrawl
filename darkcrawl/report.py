@@ -44,7 +44,10 @@ def _e(value) -> str:
 def _t(ts) -> str:
     if not ts:
         return "—"
-    return datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+    try:
+        return datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+    except (TypeError, ValueError, OSError, OverflowError):
+        return "—"
 
 
 def _table(headers: list, rows: list, mono: tuple = ()) -> str:

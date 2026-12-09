@@ -205,6 +205,19 @@ class TestCrawl(unittest.TestCase):
         self.assertEqual((self.row(HOST_B)[0], failures(HOST_B)), (STATE_CODES["failed"], 0))
         self.assertEqual(self.row(HOST_C)[0], STATE_CODES["pending"])  # exists: retried later
 
+    def test_slow_onion_offline_is_retried_not_parked(self):
+        """A 0xF0 after a 120 s HSDir wait is not proof the service is gone."""
+        seed(self.db, HOST_A)
+        url = f"http://{HOST_A}/"
+        self.run_until_held(
+            {url: LightResult(url, "", [], error="onion:offline", duration=120.0)},
+            [url], network_retries=(900,))
+        state, retries, failures = self.db.conn.execute(
+            "SELECT f.state, f.retries, w.failures FROM frontier f "
+            "JOIN pages p ON p.id=f.page_id JOIN wiki w ON w.id=p.site_id "
+            "WHERE w.domain=?", (HOST_A,)).fetchone()
+        self.assertEqual((state, retries, failures), (STATE_CODES["pending"], 1, 0))
+
     def test_network_error_with_tor_down_requeues_and_stops(self):
         seed(self.db, HOST_A)
         self.run_crawl({f"http://{HOST_A}/": LightResult(
@@ -486,6 +499,35 @@ class TestCrawl(unittest.TestCase):
         self.assertEqual(failures, 0)       # a renderer crash is not a host failure
         self.assertIsNone(next_retry)
 
+    def test_browser_crash_clears_browser_tried(self):
+        c = self._bare_crawl()
+        pid = seed(self.db, HOST_A)
+        self.db.mark_browser_tried(pid)
+        self.db.set_state(pid, "running")
+        self.db.commit()
+        item = (pid, "http", HOST_A, "/", 0, f"http://{HOST_A}/")
+        c._handle_browser(item, False, {"kind": "crash"})
+        state, tried = self.db.conn.execute(
+            "SELECT state, browser_tried FROM frontier WHERE page_id = ?", (pid,)).fetchone()
+        self.assertEqual((state, tried), (STATE_CODES["pending"], 0))
+
+    def test_single_worker_exception_is_isolated(self):
+        hosts = (HOST_A, HOST_B)
+        urls = [f"http://{h}/" for h in hosts]
+        for host in hosts:
+            seed(self.db, host)
+        broken = self.db.conn.execute(
+            "SELECT p.id FROM pages p JOIN wiki w ON w.id=p.site_id WHERE w.domain=?",
+            (HOST_B,)).fetchone()[0]
+        self.db.mark_browser_tried(broken)
+        self.db.commit()
+        # workers=1 runs the fetch on the main thread: it must be guarded too.
+        self.run_crawl({urls[1]: RuntimeError("boom")}, urls, workers=1)
+        states = [self.row(h)[0] for h in hosts]
+        self.assertEqual(states.count(STATE_CODES["done"]), 1)
+        self.assertEqual(states[1], STATE_CODES["failed"])
+        self.assertEqual(self.db.stats()["running"], 0)
+
     def test_repeated_tab_crashes_restart_the_browser(self):
         c = self._bare_crawl()
 
@@ -579,9 +621,20 @@ class TestCrawl(unittest.TestCase):
         i = args.index("/home")
         self.assertEqual(args[i - 1], "--tmpfs")  # the user's files are hidden
         self.assertNotIn("--bind", args)          # nothing is writable on the host
+        # Tor's bridge lines live in /etc/tor: shadowed inside the sandbox.
+        with mock.patch.object(browser.os.path, "isdir",
+                               side_effect=lambda p: p == "/etc/tor"):
+            masked = browser.sandbox_args("/x/chromedriver")
+        j = masked.index("/etc/tor")
+        self.assertEqual(masked[j - 1], "--tmpfs")
         svc = browser.SandboxedService("/usr/bin/bwrap", "/x/chromedriver", port=4444)
         cmd = svc.command_line_args()
         self.assertEqual(cmd[-1], "--port=4444")  # chromedriver's own args come last
+        # Selenium honours SE_CHROMEDRIVER: it must not replace the bwrap wrapper.
+        with mock.patch.dict(os.environ, {"SE_CHROMEDRIVER": "/tmp/fake-chromedriver"}):
+            svc = browser.SandboxedService("/usr/bin/bwrap", "/x/chromedriver", port=4444)
+        self.assertEqual(svc._path, "/usr/bin/bwrap")
+        self.assertIsNone(svc.env_path())
         with mock.patch.object(browser, "bwrap_path", return_value=None):
             browser.SANDBOX.update(mode="on")
             try:

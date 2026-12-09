@@ -18,5 +18,10 @@ outputs/
 # local config overrides (config.example.toml is tracked)
 config.toml
 search_engines.toml
+# private bridge lines (tor_bridges.example.toml is tracked)
+tor_bridges.toml
+tor_status.json
 *.tmp
 
+# Docs
+TOR_BRIDGES_REPORT.md

@@ -148,9 +148,11 @@ class TestProgress(unittest.TestCase):
     def test_control_characters_cannot_reach_the_terminal(self):
         from darkcrawl import console
         from darkcrawl.parsing import parse_page_links
-        hostile = "\x1b[2J\x1b]0;pwned\x07Shop\x00\x9b31m"
+        hostile = "\x1b[2J\x1b]0;pwned\x07Shop\x00\x9b31m\u202e\u200b"
         _, title, _ = parse_page_links(f"<title>{hostile}</title>", f"http://{HOST_A}/")
         self.assertNotRegex(title, r"[\x00-\x1f\x7f-\x9f]")
+        self.assertNotIn("\u202e", title)  # bidi override cannot reorder the line
+        self.assertNotIn("\u200b", title)
         self.assertIn("Shop", title)
         with self.assertLogs(level="INFO") as logs:
             console.progress("success", f"http://{HOST_A}/\x1b[31m", hostile)
@@ -243,6 +245,22 @@ class TestCli(unittest.TestCase):
         self.assertTrue(cli._wants_crawl(
             cli.parse_args(["--search-seeds", "letters", "--workers", "40", "--max-depth", "12"])))
         self.assertTrue(cli._wants_crawl(cli.parse_args(["-t", f"http://{HOST_A}/"])))
+        # Tor settings configure the invocation: they must not turn seeding into a crawl.
+        self.assertFalse(cli._wants_crawl(
+            cli.parse_args(["--search-seeds", "letters", "--tor-mode", "managed",
+                            "--tor-instances", "2"])))
+
+    def test_tor_is_prepared_once_and_reused(self):
+        args = cli.parse_args([])
+        session, pool = object(), object()
+        with mock.patch.object(cli, "make_session", return_value=session), \
+             mock.patch.object(cli, "_prepare_tor",
+                               return_value=(pool, session, 1234)) as prepare:
+            self.assertEqual(cli._ensure_tor_ready(args, object()), (session, 1234))
+            self.assertEqual(cli._ensure_tor_ready(args, object()), (session, 1234))
+        prepare.assert_called_once()
+        self.assertIs(args.tor_pool, pool)
+        self.assertEqual(args.tor_port, 1234)
 
     def test_retry_failed_window_requeues_only_window(self):
         with tempfile.TemporaryDirectory() as tmp:

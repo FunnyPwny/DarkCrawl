@@ -74,6 +74,20 @@ class TestWebData(unittest.TestCase):
         self.assertEqual(out["rows"][0]["domain"], "a")  # missing langs go last
         self.assertEqual(store.filter_hosts(rows, page="x", size="y")["page"], 1)
 
+    def test_tor_stats_survives_a_corrupt_status_file(self):
+        db = store.ReadOnlyDatabase(self.path)
+        try:
+            self.assertFalse(store.tor_stats(db)["available"])
+            status = Path(self.tmp.name) / "tor_status.json"
+            status.write_text("not json", encoding="utf-8")
+            self.assertIsNone(store.tor_stats(db)["live"])
+            status.write_text(json.dumps({"instances": [{"label": "a"}, "bad"]}),
+                              encoding="utf-8")
+            out = store.tor_stats(db)
+            self.assertEqual([i["label"] for i in out["live"]["instances"]], ["a"])
+        finally:
+            db.close()
+
     def test_hosts_page_caches_order_across_pages(self):
         store._order_cache.clear()
         db = store.ReadOnlyDatabase(self.path)
@@ -175,6 +189,22 @@ class TestWebData(unittest.TestCase):
             self.assertEqual(cache.snapshot.n, 4)
         finally:
             store._memo._values.clear()
+
+    def test_graph_version_tracks_triage_changes(self):
+        from darkcrawl.web.graph import db_version
+        db = Database(self.path)
+        try:
+            sid = db.conn.execute("SELECT id FROM wiki LIMIT 1").fetchone()[0]
+            db.replace_host_categories([(sid, "crypto", 1.0, "rules", None, "{}")], NOW)
+            db.commit()
+            before = db_version(db)
+            # Same count, same rowid (site_id is the pk), different content:
+            # a count/max-only detector would miss this triage update.
+            db.replace_host_categories([(sid, "market", 1.0, "rules", None, "{}")], NOW + 10)
+            db.commit()
+            self.assertNotEqual(db_version(db), before)
+        finally:
+            db.close()
 
     def test_fts_query_is_safe(self):
         self.assertEqual(fts_query("bitcoin mixer"), '"bitcoin" AND "mixer"*')

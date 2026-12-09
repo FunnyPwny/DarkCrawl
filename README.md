@@ -44,6 +44,11 @@ The code is the `darkcrawl` package. Run it as a module from this directory:
 .venv/bin/python -m darkcrawl -t http://<56-char-onion>.onion/ --max-depth 2
 ```
 
+At startup it prints a compact banner: version, database and settings file,
+worker/tier/strategy limits, and the Tor mode and port. Managed Tor adds the
+bridge source, the transports in use and the bridged fetch window; read-only
+requests say so instead of pretending a crawl is starting.
+
 Useful options:
 
 | Flag | Meaning |
@@ -54,6 +59,10 @@ Useful options:
 | `--browser-sandbox MODE` | `auto` (default): run the browser tier inside a bubblewrap sandbox when `bwrap` is installed; `on`: required; `off`: never. See *Browser sandbox* below. |
 | `--host-cooldown S` | Minimum seconds between two requests to the same host (default 1). |
 | `--tor-port N` | Local Tor SOCKS port (default 9050, system tor; Tor Browser uses 9150). Also via `DARKCRAWL_TOR_PORT`. |
+| `--tor-mode MODE` | `auto` (default): use the daemon on `--tor-port` when healthy, else start managed instances; `external`: only the daemon; `managed`: only user-space Tor processes. |
+| `--tor-config FILE` | Bridge TOML for managed Tor (default: `tor_bridges.toml` next to the database). See `tor_bridges.example.toml`. |
+| `--tor-instances N` | Managed Tor processes to start; each needs a distinct bridge line. |
+| `--tor-check` | Probe the transports and bootstrap every configured bridge, print a report and exit. |
 | `--max-per-host N` | Cap pages fetched from one host per run. |
 | `--max-per-pattern N` | Cap pages per templated path family like `/page/123` (default 50). |
 | `--strategy NAME` | `shallow` (default), `site-first` (discover hosts), `popular`, or `wiki` (link lists and wiki/directory hosts first, by how many unfetched hosts they link to; needs `--categorize`). |
@@ -254,6 +263,11 @@ whether the crawl is waiting for the list to refill.
 
 ### Tor settings
 
+These lines are for the **external Tor daemon** (what `--tor-mode auto` uses when
+it is healthy). With managed Tor (`--tor-mode managed`, see *Managed Tor and
+bridge diagnostics* below) DarkCrawl writes its own torrc with the same
+essentials and none of this is needed.
+
 Lines in `/etc/tor/torrc` (root required), then `sudo systemctl restart tor`:
 
 ```
@@ -265,12 +279,15 @@ CookieAuthentication 1
 
 `ControlPort` lets the crawler ask Tor directly whether its circuits are working
 (`GETINFO status/circuit-established`), without sending any traffic. The crawler
-reads the authentication cookie (`/var/lib/tor/control_auth_cookie` by default,
-override with `DARKCRAWL_TOR_COOKIE`); on Debian that file belongs to the
+reads the authentication cookie from the first readable of
+`/var/lib/tor/control_auth_cookie` and `/run/tor/control.authcookie` (override
+with `DARKCRAWL_TOR_COOKIE`); on Debian that file belongs to the
 `debian-tor` group, so the user running the crawler must be in that group.
 Without the control port, the crawler probes hosts it already reached, then the
 Tor Project's own onion service (`www.torproject.org`, as listed on
-onion.torproject.org). It never contacts a clearnet site for this check.
+onion.torproject.org). It never contacts a clearnet site for this check. Each
+probe is bounded by `TOR_PROBE_TIMEOUT` (30 s), so a broken Tor delays the crawl
+by at most about a minute and a half instead of several minutes.
 
 - `MaxClientCircuitsPending` — with `--workers` above ~10, the default (32) is
   saturated and healthy hosts time out inside the local Tor;
@@ -284,6 +301,62 @@ onion.torproject.org). It never contacts a clearnet site for this check.
   `onion:bad-descriptor` (the service exists) are retried like timeouts.
   At start the crawler checks the flag with an
   invalid address that Tor rejects locally (no traffic) and warns if it is off.
+
+### Managed Tor and bridge diagnostics
+
+The settings above use the system daemon. For bridged access — or when the
+system daemon cannot reach the network — DarkCrawl can start its own Tor
+processes instead (no root, no `/etc/tor` edits, no AppArmor friction):
+
+```bash
+# Show what the pluggable transport supports and which bridges bootstrap.
+.venv/bin/python -m darkcrawl --tor-check
+
+# Two independent Tor processes; bridge lines come from tor_bridges.toml.
+.venv/bin/python -m darkcrawl --tor-mode managed --tor-instances 2 \
+    --workers 20 -t http://<onion>/ --max-depth 2
+```
+
+Copy `tor_bridges.example.toml` to `tor_bridges.toml`, add your bridges, and
+`chmod 600` it: the file contains private bridge certificates. Supported
+transports are `obfs4`, `snowflake`, `meek_lite` and `webtunnel`; `prefer`
+sets the order. Each instance gets its own `DataDirectory`, SOCKS port,
+control port and bridge, so two instances actually add circuit capacity
+(two `SocksPort` lines on one daemon would not). Duplicate bridge lines are
+ignored unless `allow_duplicate_bridges = true` (they separate circuits but do
+not add bridge capacity).
+
+**Where bridges come from.** There is no "request more meek": meek is a
+transport with a small set of CDN-fronted bridges, and Tor Browser ships the
+built-in one. If only meek works on your network, one instance is the whole
+supply; lower `--workers` instead of adding instances. For genuinely new
+bridges, request `obfs4`/`webtunnel`/`snowflake` lines from the Tor Project
+(https://bridges.torproject.org/, Tor Browser's *Request a bridge*, or mail
+`bridges@torproject.org` with `get transport obfs4`). Snowflake needs no
+private line: its broker hands out the rendezvous. Networks that only allow a
+popular CDN front often block everything else, in which case the stall reason
+below tells you which stage was blocked.
+
+A failing bridge reports where Tor stopped, e.g. `stuck at 10% (conn)` (bridge
+unreachable) or `stuck at 40% (handshake)` (TLS blocked, often by an
+inspecting proxy), followed by a one-line hint in the Problems list.
+
+`--tor-check` prints one line per transport (`OK`, `FAIL`, or `SKIP` when
+lyrebird does not advertise it) plus concrete problems (bootstrap timeouts,
+CDN reset/502 counts, `No more HSDir`, a transport with no bridge line). All
+candidates are checked in parallel, so the check costs about one bootstrap
+timeout, not one per bridge. When `--tor-mode auto` cannot reach the external
+daemon, the managed pool bootstraps its bridges the same way (in parallel)
+before the crawl. `tor_status.json` next to the database holds the live pool
+state; the web explorer exposes it at `/api/tor`. The prepared Tor is reused by
+`--search-seeds` and `--icons` in the same invocation, so those phases also work
+when only a bridge can reach the network.
+
+Bridged links build circuits slowly. With a managed pool the fetch window is
+`TOR_BRIDGE_PREFETCH` (default 3) per worker instead of `PREFETCH_PER_WORKER`,
+and the crawler warns above ~10–12 workers per bridge. A slow `onion:offline`
+answer (≥ `SLOW_ONION_OFFLINE`, default 30 s) is treated as an HSDir timeout and
+retried; a fast one still parks the host immediately.
 
 ### Browser sandbox
 
@@ -485,6 +558,7 @@ crawler/
 │   ├── codes.py          named constants: page states, progress tags, Tor errors
 │   ├── runtime.py        stop event / signal handling
 │   ├── seed_search.py    onion search-engine seeding (--search-seeds)
+│   ├── tor_manager.py    managed Tor instances, bridge config, --tor-check doctor
 │   ├── cli.py            argument parsing and main()
 │   └── web/              read-only web explorer (python -m darkcrawl.web)
 │       ├── server.py     stdlib HTTP server, routing, caching, security headers
@@ -495,11 +569,12 @@ crawler/
 │       └── README.md     explorer safety model, views and JSON API
 ├── tests/                offline unit tests, by area: test_crawl, test_database,
 │                         test_captcha_parsing, test_exports, test_triage, test_cli,
-│                         test_web, test_docs; shared fakes in helpers.py
+│                         test_tor, test_web, test_docs; shared fakes in helpers.py
 ├── outputs/              exported graphs / CSVs
 ├── urls.sqlite           the database
 ├── pyproject.toml, requirements.txt
 ├── config.example.toml, config.toml   tunable template / active overrides
+├── tor_bridges.example.toml   bridge list template for managed Tor
 ├── search_engines.example.toml   engine list template for --search-seeds
 ├── LICENSE               MIT
 └── README.md, DATABASE.md, TRIAGE.md, SECURITY_ANALYSIS.md, HISTORY.md, TESTS.md
@@ -517,6 +592,6 @@ See [TESTS.md](TESTS.md) for the per-module test map and conventions.
 `tests/test_docs.py` keeps the flag table, category list, API list and test names
 in this documentation in sync with the code. Lint/type-check configs live in
 `pyproject.toml`: run `ruff check darkcrawl tests` and `mypy darkcrawl` (the
-project baseline is 28 known errors; `mypy .` also checks the tests and is not the
+project baseline is 25 known errors; `mypy .` also checks the tests and is not the
 baseline). `E501` (line length) is deliberately not enforced — no formatter runs
 here and most long lines are unsplittable literals.
