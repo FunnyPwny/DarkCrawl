@@ -317,8 +317,8 @@ async function renderHosts() {
   $("#hcat").addEventListener("change", (e) => { hostsState.category = e.target.value; hostsState.page = 1; loadHostsTable(); });
   $("#hstate").addEventListener("change", (e) => { hostsState.state = e.target.value; hostsState.page = 1; loadHostsTable(); });
   $("#hclone").addEventListener("change", (e) => { hostsState.clone = e.target.checked ? "1" : ""; hostsState.page = 1; loadHostsTable(); });
-  $("#hsort").addEventListener("change", (e) => { hostsState.sort = e.target.value; loadHostsTable(); });
-  $("#hdir").addEventListener("change", (e) => { hostsState.dir = e.target.value; loadHostsTable(); });
+  $("#hsort").addEventListener("change", (e) => { hostsState.sort = e.target.value; hostsState.page = 1; loadHostsTable(); });
+  $("#hdir").addEventListener("change", (e) => { hostsState.dir = e.target.value; hostsState.page = 1; loadHostsTable(); });
   await loadHostsTable();
 }
 async function loadHostsTable() {
@@ -633,7 +633,7 @@ async function renderIdentifiers(arg) {
     '</select></div></div><div id="iddetail"></div><div id="idsucc"></div><div id="idtable"></div>';
   $("#iq").addEventListener("input", debounce((e) => { idState.q = e.target.value; idState.page = 1; loadIdentifiers(); }, 300));
   $("#ikind").addEventListener("change", (e) => { idState.kind = e.target.value; idState.page = 1; loadIdentifiers(); });
-  $("#isort").addEventListener("change", (e) => { idState.sort = e.target.value; loadIdentifiers(); });
+  $("#isort").addEventListener("change", (e) => { idState.sort = e.target.value; idState.page = 1; loadIdentifiers(); });
   if (arg && arg.includes(":")) {
     const i = arg.indexOf(":");
     await loadIdentifierDetail(arg.slice(0, i), arg.slice(i + 1));

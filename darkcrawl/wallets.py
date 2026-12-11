@@ -18,7 +18,7 @@ import logging
 import socket
 import time
 
-from .operators import BECH32, _b58decode
+from .operators import BECH32, _b58check, _b58decode, _bech32_ok
 
 CHARSET_INDEX = {c: i for i, c in enumerate(BECH32)}
 
@@ -40,6 +40,8 @@ def _convertbits(data, frombits, tobits):
 def script_pubkey(address: str) -> bytes | None:
     """Output script for a Bitcoin address (P2PKH, P2SH, SegWit v0, Taproot)."""
     if address.lower().startswith("bc1"):
+        if not _bech32_ok(address):
+            return None
         data = [CHARSET_INDEX.get(c) for c in address.lower()[3:]]
         if None in data or len(data) < 7:
             return None
@@ -48,7 +50,7 @@ def script_pubkey(address: str) -> bytes | None:
             return None
         return bytes([0x50 + version if version else 0, len(program)]) + bytes(program)
     raw = _b58decode(address)
-    if raw is None or len(raw) != 25:
+    if raw is None or len(raw) != 25 or not _b58check(address, (0x00, 0x05)):
         return None
     if raw[0] == 0x00:
         return b"\x76\xa9\x14" + raw[1:21] + b"\x88\xac"
@@ -103,6 +105,8 @@ class ElectrumClient:
             if not line.endswith(b"\n") and len(line) >= MAX_REPLY_BYTES:
                 raise ConnectionError("Electrum reply is too large")
             reply = json.loads(line)
+            if not isinstance(reply, dict):
+                raise ValueError("malformed Electrum reply")
             if reply.get("id") == self.next_id:  # skip notifications
                 if reply.get("error"):
                     raise RuntimeError(str(reply["error"]))
@@ -161,7 +165,7 @@ def enrich_wallets(db, host: str, port: int, allow_remote: bool = False,
                 logging.warning("Electrum lookup failed for %s: %s", address, e)
                 failed += 1
                 continue
-            except ConnectionError as e:
+            except OSError as e:  # ConnectionError, timeout, reset
                 logging.warning("Electrum connection lost: %s", e)
                 break
             heights = [h["height"] for h in history

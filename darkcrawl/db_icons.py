@@ -36,7 +36,7 @@ class IconStore(StoreBase):
         every host whose homepage was fetched. Returns how many rows were added."""
         cur = self.conn.execute(
             "INSERT INTO host_icons (site_id, candidates, status) "
-            "SELECT w.id, json_array('http://' || w.domain || '/favicon.ico'), 'pending' "
+            "SELECT w.id, '[\"http://' || w.domain || '/favicon.ico\"]', 'pending' "
             "FROM wiki w WHERE NOT EXISTS (SELECT 1 FROM host_icons i WHERE i.site_id = w.id) "
             "AND EXISTS (SELECT 1 FROM pages p JOIN frontier f ON f.page_id = p.id "
             "            WHERE p.site_id = w.id AND p.path = '/' AND f.state = ?)",

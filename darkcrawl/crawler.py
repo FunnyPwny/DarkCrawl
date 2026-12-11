@@ -30,7 +30,7 @@ from .browser import (
 from .captcha import context_of, detect_captcha, detect_captcha_dom, is_readable
 from .codes import Onion, State, Tag
 from .console import progress
-from .db import SCHEME_CODES, Database
+from .db import SCHEME_CODES, STATE_CODES, Database
 from .fetch import (
     LightResult,
     control_port_for,
@@ -62,11 +62,21 @@ from .seed_search import (
     run_seeder,
     state_path_for,
 )
-from .urls import canonical_path, is_v3_onion, parse_seed, path_pattern
+from .urls import canonical_path, is_crawlable_url, is_v3_onion, parse_seed, path_pattern
 
 
-def record_responses(db: Database, responses: list, now: float):
-    """Record the status of every Document response seen during a fetch."""
+def record_responses(db: Database, responses: list, now: float,
+                     final_url: str | None = None):
+    """Record the status of every Document response seen during a fetch.
+
+    With ``final_url``, only that page is recorded: redirect hops and
+    sub-frame documents must not make an uncrawled page look already crawled
+    (``directories.last_crawled`` drives the recrawl window).
+    """
+    final_key = None
+    if final_url is not None:
+        final = urlparse(final_url)
+        final_key = (final.scheme, (final.hostname or "").lower(), canonical_path(final))
     for url, status, resource_type in responses:
         if resource_type != "Document":
             continue  # skip images, scripts, and stylesheets
@@ -76,6 +86,9 @@ def record_responses(db: Database, responses: list, now: float):
             continue
         host = (parsed.hostname or "").lower()
         if parsed.scheme not in SCHEME_CODES or not is_v3_onion(host):
+            continue
+        if final_key is not None and (
+                parsed.scheme, host, canonical_path(parsed)) != final_key:
             continue
         site_id = db.upsert_site(host, None, now)
         db.record_path(site_id, parsed.scheme, canonical_path(parsed), status, now)
@@ -182,20 +195,22 @@ def store_page(db: Database, page: PageData, fid: int, depth: int,
     another member of their family is crawled in depth); their homepage still is,
     and links to them are recorded. Returns the number of pages (re)queued.
     """
+    if not is_crawlable_url(page.final_url):
+        # v3 onion, http(s), and the scheme's own default port: content from
+        # another port or scheme must not be stored under this page's identity.
+        logging.info("Redirected off the crawlable onion network to %s, skipping",
+                     page.final_url)
+        db.set_state(fid, State.FAILED)
+        return 0
     parsed = urlparse(page.final_url)
     final_host = (parsed.hostname or "").lower()
     final_path = canonical_path(parsed)
-
-    if not is_v3_onion(final_host):
-        logging.info("Redirected off the onion network to %s, skipping", page.final_url)
-        db.set_state(fid, State.FAILED)
-        return 0
     if len(final_path) > config.MAX_PATH_LENGTH:
         logging.info("Final path too long for %s, marking failed", page.final_url)
         db.set_state(fid, State.FAILED)
         return 0
 
-    record_responses(db, page.responses, now)
+    record_responses(db, page.responses, now, page.final_url)
 
     title = stored_title(page.title, response_status(page.responses)) if final_path == "/" else None
     db.upsert_site(final_host, title, now)
@@ -386,47 +401,55 @@ class Crawl:
     # ------------------------------------------------------------ lifecycle
 
     def run(self, start_urls: list):
-        # A previous run may have died with pages marked as in progress. Done here,
-        # not in Database.__init__, so exports can read a locked DB.
-        requeued = self.db.reset_running()
-        self.db.commit()
-        self.db.checkpoint("TRUNCATE")  # reclaim WAL left by a previous/interrupted run
-        if requeued:
-            logging.info("Requeued %d interrupted page(s).", requeued)
-        if self.workers > 1 and self.use_light:
-            self.executor = ThreadPoolExecutor(max_workers=self.workers)
-        if config.ICON_INLINE_SECONDS > 0:
-            self.icon_thread = threading.Thread(target=self._icon_drainer,
-                                                name="icon-drainer", daemon=True)
-            self.icon_thread.start()
-        # A deep queue keeps every worker busy through main-thread pauses.
-        # Bridged links build circuits slowly: keep the window narrower when a
-        # managed pool is in use (run 92 was overloaded at ~78 in flight).
-        per_worker = config.TOR_BRIDGE_PREFETCH if self.tor_pool is not None \
-            else config.PREFETCH_PER_WORKER
-        self.prefetch = max(4, self.workers * per_worker) if self.executor else 0
-        if self.tor_pool is not None:
-            logging.info("Bridged fetch window: %d in flight (%d worker(s) × %d).",
-                         self.prefetch, self.workers, per_worker)
-        self.fetch_cap = self.prefetch  # fetches in flight (never throttled)
-        now = time.time()
-        self.budget = {"sites": self.db.mirror_budget_sites(), "at": now}
-        self.timers = {"watch": 0.0, "triage": now}
-
-        self._seed(start_urls)
-        stale = self.db.requeue_stale(time.time() - self.recrawl_after)
-        self.db.commit()
-        if stale:
-            logging.info("Requeued %d stale page(s) for recrawling.", stale)
-
         try:
+            # A previous run may have died with pages marked as in progress. Done here,
+            # not in Database.__init__, so exports can read a locked DB.
+            requeued = self.db.reset_running()
+            reopened = self.db.reopen_cap_skipped()  # --max-per-host is per run
+            self.db.commit()
+            if reopened:
+                logging.info("Reopened %d page(s) skipped by --max-per-host in a previous run.",
+                             reopened)
+            self.db.checkpoint("TRUNCATE")  # reclaim WAL left by a previous/interrupted run
+            if requeued:
+                logging.info("Requeued %d interrupted page(s).", requeued)
+            if self.workers > 1 and self.use_light:
+                self.executor = ThreadPoolExecutor(max_workers=self.workers)
+            if config.ICON_INLINE_SECONDS > 0:
+                self.icon_thread = threading.Thread(target=self._icon_drainer,
+                                                    name="icon-drainer", daemon=True)
+                self.icon_thread.start()
+            # A deep queue keeps every worker busy through main-thread pauses.
+            # Bridged links build circuits slowly: keep the window narrower when a
+            # managed pool is in use (run 92 was overloaded at ~78 in flight).
+            per_worker = config.TOR_BRIDGE_PREFETCH if self.tor_pool is not None \
+                else config.PREFETCH_PER_WORKER
+            self.prefetch = max(4, self.workers * per_worker) if self.executor else 0
+            if self.tor_pool is not None:
+                logging.info("Bridged fetch window: %d in flight (%d worker(s) × %d).",
+                             self.prefetch, self.workers, per_worker)
+            self.fetch_cap = self.prefetch  # fetches in flight (never throttled)
+            now = time.time()
+            self.budget = {"sites": self.db.mirror_budget_sites(), "at": now}
+            self.timers = {"watch": 0.0, "triage": now}
+
+            self._seed(start_urls)
+            stale = self.db.requeue_stale(time.time() - self.recrawl_after)
+            self.db.commit()
+            if stale:
+                logging.info("Requeued %d stale page(s) for recrawling.", stale)
+
             self._main_loop()
         except BaseException:
-            # An abnormal exit must not orphan Chrome/chromedriver: the driver
-            # never reaches the caller in this path.
-            self._shutdown()
-            quit_driver(self.bstate["driver"])
-            self.bstate["driver"] = None
+            # An abnormal exit must not orphan Chrome/chromedriver or the
+            # executor/icon thread, even when the failure is in setup.
+            try:
+                self._shutdown()
+            except Exception:  # noqa: BLE001 - keep the original exception
+                logging.exception("Shutdown after an error failed")
+            finally:
+                quit_driver(self.bstate["driver"])
+                self.bstate["driver"] = None
             raise
         else:
             self._shutdown()
@@ -520,9 +543,11 @@ class Crawl:
         # being loaded is waited for.
         while True:
             try:
-                self.browser_jobs.get_nowait()
+                item, _captcha = self.browser_jobs.get_nowait()
             except queue.Empty:
                 break
+            # The page never got its browser verdict: let a later run escalate again.
+            self.db.reset_browser_tried(item[0])
         self.browser_jobs.put(None)
         if self.bstate["thread"] is not None:
             self.bstate["thread"].join(timeout=config.BROWSER_JOIN_TIMEOUT)
@@ -561,7 +586,7 @@ class Crawl:
                 keep.append(row)
                 continue
             if self.max_per_host and self.fetched_per_host[host] >= self.max_per_host:
-                self.db.set_state(fid, State.SKIPPED)
+                self.db.skip_for_cap(fid)  # reopened at the start of the next run
                 continue
             last = self.db.last_crawled(host, scheme, path)
             if last is not None and now - last < self.recrawl_after:
@@ -706,18 +731,35 @@ class Crawl:
         """
         from .fetch import make_session
         from .icons import fetch_icon
-        try:
-            session = make_session(self._tor_port())
-        except Exception as e:
-            logging.warning("Inline icon drainer disabled: %s", e)
-            return
+        session = None
+        session_port = None
         while not stop_event.is_set() and not self.icon_stop.is_set():
             if self.icon_stop.wait(config.ICON_INLINE_SECONDS):
                 break
+            port = self._tor_port()
+            if session is None or port != session_port:
+                # A restarted Tor instance has a new SOCKS port: never keep
+                # using the dead one (icons would silently be stored as "none").
+                if session is not None:
+                    try:
+                        session.close()
+                    except Exception:  # noqa: BLE001 - closing is best effort
+                        pass
+                try:
+                    session = make_session(port)
+                except Exception as e:
+                    logging.warning("Inline icon drainer disabled: %s", e)
+                    return
+                session_port = port
             try:
                 self._drain_icons_once(session, fetch_icon)
             except Exception as e:  # an icon problem must never stop the crawl
                 logging.warning("Inline icon batch skipped: %s", e)
+        if session is not None:
+            try:
+                session.close()
+            except Exception:  # noqa: BLE001
+                pass
 
     def _drain_icons_once(self, session, fetch_icon) -> dict:
         """Fetch one small batch of pending icons. Returns counts by outcome."""
@@ -806,9 +848,20 @@ class Crawl:
             try:
                 engines = load_engines(self.engines_file or default_engines_file(self.db.path))
                 logging.info("Seed search (quick pass, crawl paused meanwhile)...")
-                summary = run_seeder(self.db, self.session, engines, full=False, max_pages=1,
-                                     state_path=state_path_for(self.db.path),
-                                     stop=stop_event.wait)
+                seed_session = self.session
+                close_seed_session = False
+                if self.tor_pool is not None:
+                    # The primary instance may have been restarted since start.
+                    seed_session = make_session(self._tor_port())
+                    close_seed_session = True
+                try:
+                    summary = run_seeder(self.db, seed_session, engines, full=False,
+                                         max_pages=1, delay=config.SEED_DELAY,
+                                         state_path=state_path_for(self.db.path),
+                                         stop=stop_event.wait)
+                finally:
+                    if close_seed_session:
+                        seed_session.close()
                 total = sum(s["new"] for s in summary.values())
                 logging.info("Seed search done: %d new host(s) queued.", total)
                 self.cache["empty_at"] = 0.0
@@ -880,7 +933,8 @@ class Crawl:
     def _wait_for_tor(self) -> bool:
         if self.tor_pool is None:
             return wait_for_tor_light(self.session, deadline=self.deadline,
-                                      references=self._probe_hosts)
+                                      references=self._probe_hosts,
+                                      control_port=control_port_for(self.tor_port))
         wait = 30.0
         while not stop_event.is_set():
             if self.deadline is not None and time.time() >= self.deadline:
@@ -996,10 +1050,10 @@ class Crawl:
                 wait_for_js_challenge(d, page, responses=responses)
             current_url, title = d.current_url, d.title
             if (not current_url.startswith("chrome-error://")
-                    and not is_v3_onion(urlparse(current_url).hostname or "")):
-                # A hostile onion redirected the browser off the onion network.
-                # The requests already happened (through Tor), but nothing of the
-                # clearnet page is parsed or stored.
+                    and not is_crawlable_url(current_url)):
+                # A hostile onion redirected the browser off the crawlable onion
+                # network (clearnet, another port or scheme). The requests already
+                # happened through Tor, but nothing of that page is parsed or stored.
                 return {"kind": "off_onion", "url": current_url,
                         "duration": time.monotonic() - started}
             html = d.page_source
@@ -1113,9 +1167,17 @@ class Crawl:
             return
         if kind == "chrome_error":
             self._fail_host(host)
+            self.db.record_fetch(fid, "browser", None, "chrome-error", time.time())
+            self.db.log_attempt(self.run_id, fid, "browser", None, "chrome-error",
+                                out.get("duration", 0.0),
+                                tor_instance=tor_instance, tor_transport=tor_transport)
             self._mark_failed(item, "skipped", "chrome-error")
             return
         if kind == "off_onion":
+            self.db.record_fetch(fid, "browser", None, "off-onion", time.time())
+            self.db.log_attempt(self.run_id, fid, "browser", None, "off-onion",
+                                out.get("duration", 0.0),
+                                tor_instance=tor_instance, tor_transport=tor_transport)
             return self._mark_failed(item, "skipped", "off-onion")
         if kind in ("error", "tor_down"):
             reason = out.get("reason", "")
@@ -1134,6 +1196,7 @@ class Crawl:
                     # Retry later without blocking anything: hold the host back.
                     progress(Tag.RETRY, page, f"{reason} {failures}/{config.MAX_RETRIES}")
                     self.db.set_state(fid, State.PENDING)
+                    self.db.reset_browser_tried(fid)  # the retry may use the browser again
                     self.db.delay_host(host, time.time() + 30 * failures)
                     return
             self._fail_host(host)
@@ -1156,6 +1219,16 @@ class Crawl:
             self._fail_captcha(host)
             progress(Tag.CAPTCHA, page, f"{challenge.kind}:blocked")
             return
+        if status is not None and status >= 400:
+            # Same verdict as the light tier: an error page is not content, and
+            # its links must not be queued as if the fetch had succeeded.
+            reason = f"HTTP {status}"
+            self.db.record_fetch(fid, "browser", status, reason, time.time())
+            self.db.log_attempt(self.run_id, fid, "browser", status, reason, out["duration"],
+                                tor_instance=tor_instance, tor_transport=tor_transport)
+            self._fail_host(host)
+            self._mark_failed(item, "skipped", reason)
+            return
         self.db.record_fetch(fid, "browser", status, None, time.time())
         self.db.log_attempt(self.run_id, fid, "browser", status, None, out["duration"],
                             tor_instance=tor_instance, tor_transport=tor_transport)
@@ -1167,13 +1240,17 @@ class Crawl:
 
     def _finish(self, item, page_data: PageData):
         fid, scheme, host, path, depth, page = item
-        self.fetched_per_host[host] += 1
-        self.stats["ok"] += 1
+        self.crashes.pop(fid, None)  # a success ends the crash streak for this page
         if time.time() - self.budget["at"] > config.MIRROR_BUDGET_REFRESH:
             self.budget.update(sites=self.db.mirror_budget_sites(), at=time.time())
         queued = store_page(self.db, page_data, fid, depth, self.max_depth, self.quiet,
                             time.time(), max_per_pattern=self.max_per_pattern,
                             deep_skip=self.budget["sites"])
+        # store_page can still reject the page (off-onion redirect, over-long path)
+        # and mark it failed: only a stored page counts as fetched.
+        if self.db.page_state(fid) != STATE_CODES[State.FAILED]:
+            self.fetched_per_host[host] += 1
+            self.stats["ok"] += 1
         if queued:
             self.cache["empty_at"] = 0.0  # new work: the next selection may query again
 
@@ -1214,7 +1291,10 @@ class Crawl:
                     progress(Tag.BROWSER, page, f"{challenge.kind} challenge",
                              level=logging.DEBUG)
                 else:
-                    # Already tried in the browser (or cannot clear it): never index it.
+                    # Already tried in the browser (or cannot clear it): never index it,
+                    # and record the verdict so it does not loop across runs.
+                    self.db.mark_captcha(fid, challenge.kind, challenge.signals, "light",
+                                         self.run_id, context=context_of(light.html, challenge))
                     self._fail_captcha(host)
                     progress(Tag.CAPTCHA, page, f"{challenge.kind}:blocked")
                     return "done"

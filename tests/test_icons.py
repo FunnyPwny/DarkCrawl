@@ -33,6 +33,11 @@ class TestIconParsing(unittest.TestCase):
         self.assertEqual(urls, [f"http://{HOST_A}/img/logo.png", f"http://{HOST_B}/t.png",
                                 f"http://{HOST_A}/favicon.ico"])
 
+    def test_empty_icon_href_is_not_the_page_itself(self):
+        self.assertEqual(icon_urls('<link rel="icon"><link rel="icon" href="#">',
+                                   f"http://{HOST_A}/"),
+                         [f"http://{HOST_A}/favicon.ico"])
+
     def test_no_icon_link_falls_back_to_favicon(self):
         self.assertEqual(icon_urls("<p>no head</p>", f"http://{HOST_A}/"),
                          [f"http://{HOST_A}/favicon.ico"])
@@ -273,6 +278,15 @@ class TestIconStorage(unittest.TestCase):
         self.assertEqual(self.db.icon_counts().get("pending"), 3)  # untouched
 
 
+def _onion_host(i: int) -> str:
+    """A valid v3 onion address, unique per i (checksum included)."""
+    import base64
+    import hashlib
+    pub = hashlib.sha256(str(i).encode()).digest()
+    check = hashlib.sha3_256(b".onion checksum" + pub + b"\x03").digest()[:2]
+    return base64.b32encode(pub + check + b"\x03").decode().lower() + ".onion"
+
+
 class SlowSession:
     """Every download takes a while, like a Tor request."""
 
@@ -299,7 +313,7 @@ class TestIconRunControl(TestIconStorage):
         from darkcrawl.runtime import stop_event
         self.categorise()
         for i in range(60):  # a long queue: the old code downloaded all of it first
-            host = f"{i:056d}.onion"
+            host = _onion_host(i)
             sid = self.db.site_id(host, NOW)
             pid = self.db.page_id(sid, "http", "/")
             self.db.log_attempt(None, pid, "light", 200, None, 1.0)

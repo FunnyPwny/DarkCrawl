@@ -39,12 +39,19 @@ with "database is locked"; rerun it.
 `dom` (live DOM), `frame` (iframe), `redirect` (§5). Full page bodies are never
 stored; the excerpt is the only page text kept.
 
-**Languages** ([`normalize_lang`](darkcrawl/parsing.py)) are reduced to the
-primary ISO 639 language: case and `_`/`-` unified, region and script dropped
-(`en-US`, `en_us`, `EN-en`, `en-GB` → `en`; `zh-Hant-TW`, `cmn` → `zh`), common
-mistakes mapped (`us` → `en`, `jp` → `ja`), placeholders and non-languages
-(`${lang}`, `zxx`, `eq-PZ`) dropped. Older raw values are normalised when read, so
-existing data merges without a recrawl.
+**Languages** are stored raw: the crawler keeps the `<html lang=…>` declaration
+as the site wrote it (cleaned, capped at 64 characters) and never discards it at
+collection time. Normalisation happens on read, for analysis
+([`normalize_lang`](darkcrawl/parsing.py)): case and `_`/`-` unified, region and
+script dropped (`en-US`, `en_us`, `EN-en`, `en-GB` → `en`; `zh-Hant-TW`, `cmn` →
+`zh`), common mistakes mapped (`us` → `en`, `jp` → `ja`), placeholders dropped
+(`${lang}`, `eq-PZ`). Two-letter codes must be a known ISO 639-1 code.
+**Three-letter codes are kept on purpose**, obscure ISO 639-3 ones included: a
+niche language is itself a signal that can identify a peculiar site. `zxx`,
+`und`, `mul` and `mis` are kept too — "no linguistic content", "undetermined",
+"multiple languages" and "uncoded languages" describe the page rather than being
+noise; filter them in a view if you only want natural languages. Older raw
+values are normalised when read, so existing data merges without a recrawl.
 
 ---
 

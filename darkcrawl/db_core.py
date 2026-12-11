@@ -24,15 +24,26 @@ class CoreStore(StoreBase):
         # Opening must stay write-free when the schema is already complete: --stats
         # and exports can run while a crawl holds the write lock. Only a missing
         # object (new database, or an older one) triggers writes.
-        if self.conn.execute("PRAGMA journal_mode").fetchone()[0].lower() != "wal":
-            self.conn.execute("PRAGMA journal_mode=WAL")
+        try:
+            if self.conn.execute("PRAGMA journal_mode").fetchone()[0].lower() != "wal":
+                self.conn.execute("PRAGMA journal_mode=WAL")
+        except sqlite3.OperationalError as e:
+            # Read-only file or directory: reads still work (WAL needs a writable
+            # -shm, so a read-only WAL copy may need to be copied to a writable
+            # place, or opened with immutable=1, for evidence work).
+            logging.debug("Could not switch to WAL: %s", e)
         self.conn.execute("PRAGMA synchronous=NORMAL")
         # Without a limit the WAL keeps its high-water mark (it reached 1.2 GB before).
         self.conn.execute("PRAGMA journal_size_limit=67108864")
         self.conn.execute("PRAGMA cache_size=-65536")
         if not schema_complete(self.conn):
-            self.conn.executescript(SCHEMA)
-            self.conn.commit()
+            try:
+                self.conn.executescript(SCHEMA)
+                self.conn.commit()
+            except sqlite3.OperationalError as e:
+                # Read-only file or a crawl holding the lock: reads still work,
+                # and a later writable open creates the missing objects.
+                logging.debug("Schema creation deferred: %s", e)
         try:
             migrate(self.conn)
         except sqlite3.OperationalError as e:
@@ -89,18 +100,19 @@ class CoreStore(StoreBase):
 
     @locked
     def upsert_site(self, domain: str, title, now: float) -> int:
-        row = self.conn.execute(
+        self.conn.execute(
             """
             INSERT INTO wiki (domain, title, first_discovered, last_seen)
             VALUES (?, ?, ?, ?)
             ON CONFLICT(domain) DO UPDATE SET
                 last_seen = excluded.last_seen,
                 title = COALESCE(excluded.title, wiki.title)
-            RETURNING id
             """,
             (domain, title, now, now),
-        ).fetchone()
-        return row[0]
+        )
+        # A separate select instead of RETURNING keeps SQLite 3.35 optional.
+        return self.conn.execute("SELECT id FROM wiki WHERE domain = ?",
+                                 (domain,)).fetchone()[0]
 
     @locked
     def record_title(self, site_id: int, title: str, now: float):
@@ -207,6 +219,15 @@ class CoreStore(StoreBase):
         return self.conn.execute(
             "SELECT id FROM pages WHERE site_id = ? AND scheme = ? AND path = ?",
             (site_id, scheme_code, path)).fetchone()[0]
+
+    @locked
+    def page_id_existing(self, host: str, scheme: str, path: str) -> int | None:
+        """Id of an existing page, without creating it (read-only, locked)."""
+        row = self.conn.execute(
+            "SELECT p.id FROM pages p JOIN wiki w ON w.id = p.site_id "
+            "WHERE w.domain = ? AND p.scheme = ? AND p.path = ?",
+            (host, SCHEME_CODES[scheme], path)).fetchone()
+        return row[0] if row else None
 
     @locked
     def page_site(self, page_id: int) -> int | None:

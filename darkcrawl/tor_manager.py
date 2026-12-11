@@ -310,6 +310,10 @@ def _release_ports(*ports) -> None:
 def _q(value) -> str:
     """Quote a torrc path/value that may contain spaces (plain when it cannot)."""
     text = str(value)
+    if "#" in text:
+        # Tor treats '#' as a comment even inside quotes: the value would be
+        # silently truncated. Fail loudly instead.
+        raise TorError(f"torrc values cannot contain '#': {text!r}")
     if not any(ch.isspace() or ch in '"\\' for ch in text):
         return text
     escaped = text.replace("\\", "\\\\").replace('"', '\\"')
@@ -428,7 +432,7 @@ class TorInstance:
         """
         deadline = time.time() + timeout
         while time.time() < deadline:
-            if stop is not None and stop.is_set():
+            if ((stop is not None and stop.is_set()) or stop_event.is_set()):
                 self.last_error = "stopped"
                 return False
             process = self.process  # one read: stop() may clear it from another thread
@@ -480,10 +484,18 @@ class TorInstance:
                 pass
             self._log_fh = None
         self.healthy = False
-        if not self._ports_released:  # stop() is called twice on a pool shutdown
+        reaped = process is None or process.poll() is not None
+        if not reaped and process is not None:
+            # It survived SIGKILL: keep its ports reserved rather than hand them
+            # to a new instance that would collide with a still-running process.
+            # Mark them settled so a second stop() does not release them later.
+            self._ports_released = True
+            logging.warning("Tor process %s did not exit; its ports stay reserved",
+                            process.pid)
+        elif not self._ports_released:  # stop() is called twice on a pool shutdown
             self._ports_released = True
             _release_ports(self.socks_port, self.control_port)
-        if cleanup:
+        if cleanup and reaped:
             shutil.rmtree(self.data_dir, ignore_errors=True)
 
     def failure_reason(self) -> str:
@@ -790,7 +802,13 @@ class TorPool:
                 instance = self._boot_instance(bridge, stop=cancel)
                 if instance is not None:
                     with lock:
-                        found.append((index, instance))
+                        keep = not cancel.is_set()
+                        if keep:
+                            found.append((index, instance))
+                    if not keep:
+                        # Cancelled while bootstrapping: never leave it running.
+                        instance.stop(cleanup=True)
+                        return
                     logging.info("Tor instance %s (%s) ready on SOCKS 127.0.0.1:%d",
                                  instance.label, instance.transport, instance.socks_port)
 
@@ -931,6 +949,7 @@ class TorPool:
                 if instance.ok():
                     instance.healthy = True
                     instance.failures = 0
+                    instance.next_restart = 0.0
                     instance.last_error = None
                     continue
                 instance.healthy = False
@@ -961,6 +980,7 @@ class TorPool:
                     instance.healthy = bool(ok)
                     if ok:
                         instance.failures = 0
+                        instance.next_restart = 0.0
                         instance.last_error = None
                         logging.info("Tor instance %s restarted on SOCKS 127.0.0.1:%d",
                                      instance.label, instance.socks_port)

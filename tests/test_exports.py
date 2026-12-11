@@ -188,6 +188,12 @@ class TestExports(unittest.TestCase):
         exporters.filter_host_graph(G, min_weight=10 ** 6)  # drops every edge
         self.assertEqual((G.number_of_nodes(), G.number_of_edges()), before)
 
+    def test_html_viewer_focus_uses_view_coordinates(self):
+        path = os.path.join(self.tmp.name, "view.html")
+        exporters.export_html(self.db, path)
+        text = Path(path).read_text(encoding="utf-8")
+        self.assertIn("zoomAt(2.2, tx + k * n.x, ty + k * n.y)", text)
+
     def test_host_graph_viz_attributes(self):
         G = exporters.build_host_graph(self.db)
         self.assertIn("size", G.nodes[HOST_A])

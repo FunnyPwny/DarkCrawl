@@ -117,6 +117,19 @@ class TestDatabase(unittest.TestCase):
         self.assertEqual(self.db.next_pending()[0], pid)
         self.assertEqual(self.db.last_crawled(HOST_A, "http", "/"), 0)  # recrawl window bypassed
 
+    def test_refresh_langs_requeues_only_hosts_with_a_language(self):
+        pid = seed(self.db, HOST_A)
+        site = self.db.site_id(HOST_A, NOW)
+        self.db.record_path(site, "http", "/", 200, NOW)
+        self.db.set_state(pid, "done")
+        self.db.conn.execute("UPDATE pages SET lang = 'en' WHERE id = ?", (pid,))
+        other = seed(self.db, HOST_B)
+        self.db.set_state(other, "done")  # no stored language: nothing to refresh
+        self.db.commit()
+        self.assertEqual(self.db.refresh_langs(), 1)
+        self.assertEqual(self.db.next_pending()[0], pid)
+        self.assertEqual(self.db.last_crawled(HOST_A, "http", "/"), 0)  # recrawl window bypassed
+
     def test_browser_tried_and_retry_failed(self):
         pid = seed(self.db, HOST_A)
         self.assertFalse(self.db.browser_tried(pid))
@@ -158,6 +171,21 @@ class TestDatabase(unittest.TestCase):
             "SELECT next_retry_at FROM wiki WHERE domain=?", (HOST_A,)).fetchone()[0])
         self.assertIsNotNone(self.db.conn.execute(
             "SELECT next_retry_at FROM wiki WHERE domain=?", (HOST_B,)).fetchone()[0])
+
+    def test_retry_network_failures_with_no_errors_is_a_noop(self):
+        self.assertEqual(self.db.retry_network_failures(set()), 0)
+
+    def test_redirect_provenance_is_not_overwritten(self):
+        src = seed(self.db, HOST_A)
+        dst = seed(self.db, HOST_B)
+        a, b = self.db.site_id(HOST_A, NOW), self.db.site_id(HOST_B, NOW)
+        self.db.add_links_many([(src, dst, a, b, NOW, "redirect")])
+        self.db.add_links_many([(src, dst, a, b, NOW + 1, "href")])
+        self.db.commit()
+        kind = self.db.conn.execute(
+            "SELECT kind FROM links WHERE src_page_id = ? AND dst_page_id = ?",
+            (src, dst)).fetchone()[0]
+        self.assertEqual(kind, "redirect")
 
     def test_fetch_headers_metadata_stats_and_history(self):
         pid = seed(self.db, HOST_A)
@@ -257,11 +285,37 @@ class TestDatabase(unittest.TestCase):
         self.assertEqual(self.db.captcha_site_counts(), {HOST_A: 1})
         self.assertEqual(self.db.captcha_sites()[0][:2], (HOST_A, "anubis"))
         self.db.mark_host_failure(HOST_A, NOW, 60, 86400)
+        self.db.conn.execute("INSERT INTO directories (site_id, scheme, path, last_crawled) "
+                             "VALUES (?, 0, '/', ?)", (self.db.site_id(HOST_A, NOW), NOW))
         self.db.commit()
         self.assertIsNone(self.db.next_pending(now=NOW + 1))
         self.assertEqual(self.db.retry_captcha(), 1)
+        self.assertIsNone(self.db.conn.execute(
+            "SELECT last_crawled FROM directories").fetchone()[0])  # recrawl window lifted
         self.assertIsNotNone(self.db.next_pending(now=NOW + 1))
         self.assertEqual(self.db.stats()["captcha"], 0)
+
+    def test_cap_skipped_pages_reopen_on_the_next_run(self):
+        pid = seed(self.db, HOST_A)
+        self.db.skip_for_cap(pid)
+        self.db.commit()
+        self.assertEqual(self.db.conn.execute(
+            "SELECT state, last_error FROM frontier WHERE page_id=?", (pid,)).fetchone(),
+            (STATE_CODES["skipped"], "max-per-host"))
+        self.assertEqual(self.db.reopen_cap_skipped(), 1)
+        self.assertEqual(self.db.conn.execute(
+            "SELECT state, last_error FROM frontier WHERE page_id=?", (pid,)).fetchone(),
+            (STATE_CODES["pending"], None))
+
+    def test_reset_running_lets_the_page_escalate_again(self):
+        pid = seed(self.db, HOST_A)
+        self.db.set_state(pid, "running")
+        self.db.mark_browser_tried(pid)
+        self.db.commit()
+        self.assertEqual(self.db.reset_running(), 1)
+        self.assertEqual(self.db.conn.execute(
+            "SELECT state, browser_tried FROM frontier WHERE page_id=?", (pid,)).fetchone(),
+            (STATE_CODES["pending"], 0))
 
     def test_opening_db_does_not_write_and_crawl_requeues_interrupted_pages(self):
         pid = seed(self.db, HOST_A)
@@ -426,6 +480,42 @@ class TestDatabaseOpen(unittest.TestCase):
             finally:
                 conn.close()
 
+    def test_read_only_non_wal_database_still_opens(self):
+        import sqlite3
+        if hasattr(os, "geteuid") and os.geteuid() == 0:
+            self.skipTest("root ignores file permissions")
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "ro.sqlite")
+            Database(path).close()
+            conn = sqlite3.connect(path)
+            conn.execute("PRAGMA journal_mode=DELETE")  # not WAL
+            conn.commit()
+            conn.close()
+            os.chmod(path, 0o444)
+            try:
+                db = Database(path)  # must not raise on the WAL switch
+                db.close()
+            finally:
+                os.chmod(path, 0o644)
+
+    def test_read_only_database_missing_objects_still_opens(self):
+        import sqlite3
+        if hasattr(os, "geteuid") and os.geteuid() == 0:
+            self.skipTest("root ignores file permissions")
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "ro.sqlite")
+            Database(path).close()
+            conn = sqlite3.connect(path)
+            conn.execute("DROP INDEX idx_attempts_at")
+            conn.commit()
+            conn.close()
+            os.chmod(path, 0o444)
+            try:
+                db = Database(path)  # DDL is deferred, not fatal
+                db.close()
+            finally:
+                os.chmod(path, 0o644)
+
     def test_missing_objects_are_created(self):
         from darkcrawl.db import schema_complete
         with tempfile.TemporaryDirectory() as tmp:
@@ -439,9 +529,6 @@ class TestDatabaseOpen(unittest.TestCase):
             self.assertTrue(schema_complete(db.conn))
             db.close()
 
-
-if __name__ == "__main__":
-    unittest.main()
 
 
 class TestCompaction(unittest.TestCase):
@@ -558,3 +645,7 @@ class TestCaptchaContexts(unittest.TestCase):
             self.assertEqual(sorted(db.captcha_context_summary()),
                              [(HOST_A, "anubis", "challenge", 1), (HOST_A, "recaptcha", "login", 2)])
             db.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

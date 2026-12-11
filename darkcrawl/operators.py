@@ -20,7 +20,7 @@ is ignored.
 import base64
 import hashlib
 import re
-from collections import Counter, defaultdict
+from collections import defaultdict
 from html import unescape
 
 # Relative strength of a shared identifier as an operator signal.
@@ -85,9 +85,11 @@ def _b58check(text: str, versions: tuple) -> bool:
 
 
 def _bech32_ok(addr: str) -> bool:
+    if addr.lower() != addr and addr.upper() != addr:
+        return False  # the spec forbids mixed case
     addr = addr.lower()
     hrp, _, data = addr.rpartition("1")
-    if hrp != "bc" or len(data) < 6:
+    if hrp != "bc" or len(data) < 7:  # version + program + 6 checksum chars
         return False
     values = [BECH32.find(c) for c in data]
     if -1 in values:
@@ -99,7 +101,24 @@ def _bech32_ok(addr: str) -> bool:
         chk = (chk & 0x1ffffff) << 5 ^ v
         for i in range(5):
             chk ^= gen[i] if (top >> i) & 1 else 0
-    return chk in (1, 0x2bc830a3)  # bech32 (segwit v0) or bech32m (taproot)
+    version = values[0]
+    if version > 16:
+        return False
+    # v0 uses bech32, v1+ (taproot) uses bech32m.
+    if chk != (1 if version == 0 else 0x2bc830a3):
+        return False
+    program, acc, bits = [], 0, 0
+    for value in values[1:-6]:
+        acc = (acc << 5) | value
+        bits += 5
+        while bits >= 8:
+            bits -= 8
+            program.append((acc >> bits) & 0xFF)
+    if bits >= 5 or (acc << (8 - bits)) & 0xFF:
+        return False  # bad padding
+    if not 2 <= len(program) <= 40:
+        return False
+    return not (version == 0 and len(program) not in (20, 32))
 
 
 def pgp_fingerprints(armored: str) -> list:
@@ -249,8 +268,3 @@ def operator_clusters(identifiers: list, entity_of: dict, category_of: dict) -> 
     ranked = sorted((g for g in groups.values() if len(g) > 1), key=lambda g: (-len(g), min(g)))
     return {sid: cid for cid, members in enumerate(ranked) for sid in members}
 
-
-def shared_identifiers(identifiers: list, members: set) -> Counter:
-    """(kind, value) -> number of cluster members publishing it (shared ones only)."""
-    counts = Counter((k, v) for s, k, v in identifiers if s in members)
-    return Counter({key: n for key, n in counts.items() if n > 1})

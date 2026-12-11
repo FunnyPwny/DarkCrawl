@@ -20,6 +20,7 @@ from darkcrawl.seed_search import (
     load_engines,
     no_excerpt_hosts,
     run_seeder,
+    save_state,
     state_path_for,
 )
 
@@ -118,6 +119,15 @@ class TestSeeder(unittest.TestCase):
         summary2, _ = self.do_run(pages)
         self.assertEqual(summary2[HOST_C]["new"], 0)  # deduped
 
+    def test_plain_pass_reads_only_page_one(self):
+        pages = {ENG.query_url("a"): results(f"http://{HOST_A}/p1")}
+        for n in range(2, 11):
+            pages[ENG.result_page_url("a", n)] = results(f"http://{HOST_A}/p{n}")
+        for c in ALPHABET[1:]:
+            pages[ENG.query_url(c)] = results()
+        _, calls = self.do_run(pages, full=False, max_pages=10)
+        self.assertEqual(len([u for u in calls if "q=a" in u]), 1)  # --search-seeds-full off
+
     def test_max_pages_caps_fetches(self):
         pages = {ENG.query_url("a"): results(f"http://{HOST_A}/p1")}
         for n in range(2, 11):
@@ -135,6 +145,26 @@ class TestSeeder(unittest.TestCase):
             pages[ENG.query_url(c)] = results()
         summary, _ = self.do_run(pages, max_new=1)
         self.assertEqual(summary[HOST_C]["new"], 1)
+        # Sliced-off links must not leave wiki/pages rows behind (they would be
+        # skipped forever): only the engine home and the one kept seed exist.
+        self.assertEqual(self.db.conn.execute("SELECT COUNT(*) FROM wiki").fetchone()[0], 2)
+
+    def test_expired_cooldown_does_not_abort_the_pass(self):
+        self.state.write_text(json.dumps({"cooldown": {HOST_C: time.time() - 1}}),
+                              encoding="utf-8")
+        pages = {ENG.query_url(c): results() for c in ALPHABET}
+        _, calls = self.do_run(pages)
+        self.assertGreater(len(calls), 1)  # not just the first letter
+
+    def test_network_error_keeps_the_page_and_stops_the_engine(self):
+        pages = {ENG.query_url("a"): results(f"http://{HOST_A}/")}
+        pages[ENG.result_page_url("a", 2)] = Exception("ConnectTimeout")
+        for c in ALPHABET[1:]:
+            pages[ENG.query_url(c)] = results()
+        _, calls = self.do_run(pages)
+        self.assertFalse(any("q=b" in u for u in calls))  # stopped, not moved on
+        state = json.loads(self.state.read_text(encoding="utf-8"))
+        self.assertEqual(state["pos"]["full"][HOST_C], [0, 2])  # retry this page
 
     def test_state_resume_skips_done_letters(self):
         self.state.write_text(json.dumps({"pos": {HOST_C: [2, 1]}}), encoding="utf-8")
@@ -155,6 +185,24 @@ class TestSeeder(unittest.TestCase):
         state = json.loads(self.state.read_text(encoding="utf-8"))
         self.assertEqual(state["pos"]["full"][HOST_C], [2, 1])  # untouched
         self.assertIn(HOST_C, state["pos"]["quick"])
+
+    def test_path_style_query_gets_a_query_string_for_pagination(self):
+        eng = seed_search.Engine("e", f"http://{ENG.domain}/",
+                                 f"http://{ENG.domain}/search/{{q}}")
+        self.assertEqual(eng.result_page_url("term", 2),
+                         f"http://{ENG.domain}/search/term?page=2")
+
+    def test_audit_log_truncation_keeps_the_callers_alias(self):
+        state = {"log": []}
+        alias = state["log"]                 # run_seeder keeps appending through its alias
+        for i in range(1500):
+            alias.append(i)
+        save_state(self.state, state)       # first save truncates
+        alias.append(1500)
+        save_state(self.state, state)       # must not lose the new entry
+        log = json.loads(self.state.read_text(encoding="utf-8"))["log"]
+        self.assertEqual(log[-1], 1500)
+        self.assertEqual(len(log), 1000)
 
     def test_engine_error_stops_query_without_hammering(self):
         pages = {ENG.query_url("a"): Exception("captcha")}
@@ -182,6 +230,7 @@ class TestSeeder(unittest.TestCase):
         self.assertTrue(all("q=b" not in u for u in calls))
         state = json.loads(self.state.read_text(encoding="utf-8"))
         self.assertGreater(state["cooldown"][HOST_C], time.time())  # persisted
+        self.assertEqual(state["pos"]["full"][HOST_C], [0, 1])  # query a not skipped
         # next pass while cooling: the engine is not queried at all
         calls.clear()
         with mock.patch.object(seed_search, "fetch_light", side_effect=fake):
@@ -245,6 +294,9 @@ min_query_len = 2
         with self.assertRaises(ValueError):  # query on another host than home
             load_engines(self.write(f'[[engine]]\nname="x"\nhome="http://{HOST_C}/"\n'
                                     f'query="http://{HOST_A}/?q={{q}}"\n'))
+        with self.assertRaises(ValueError):  # non-default port changes the page identity
+            load_engines(self.write(f'[[engine]]\nname="x"\nhome="http://{HOST_C}:8080/"\n'
+                                    f'query="http://{HOST_C}:8080/?q={{q}}"\n'))
 
     def test_min_query_len_filters_letters(self):
         db = Database(os.path.join(self.tmp.name, "db.sqlite"))

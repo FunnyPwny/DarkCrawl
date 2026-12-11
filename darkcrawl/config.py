@@ -162,9 +162,9 @@ GENERIC_NETWORK_ERRORS = frozenset({"ConnectTimeout", "ConnectionError", "ReadTi
 ONION_TRANSIENT_ERRORS = frozenset({Onion.BAD_DESCRIPTOR, Onion.INTRO_FAILED,
                                     Onion.RENDEZVOUS_FAILED, Onion.INTRO_TIMEOUT})
 NETWORK_ERRORS = GENERIC_NETWORK_ERRORS | ONION_TRANSIENT_ERRORS
-# Definitive answers: not published (offline) or not a valid address: failed at
-# once, host backed off as usual, no spaced retries.
-ONION_GONE_ERRORS = frozenset({Onion.OFFLINE, Onion.INVALID_ADDRESS})
+# Definitive answers (not published, invalid address) are not retried: the
+# general failure path backs the host off at once. A slow 0xF0 is the exception
+# (see SLOW_ONION_OFFLINE).
 # The service is up but needs client authorization: the page fails, the host is
 # not blamed.
 ONION_PRIVATE_ERRORS = frozenset({Onion.AUTH_REQUIRED, Onion.AUTH_WRONG})

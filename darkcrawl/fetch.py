@@ -15,7 +15,7 @@ from .urls import is_crawlable_url
 
 SCRIPT_RE = re.compile(r"<script\b", re.IGNORECASE)
 NOSCRIPT_RE = re.compile(r"<noscript\b", re.IGNORECASE)
-CHARSET_RE = re.compile(r"charset=([\w.-]+)", re.IGNORECASE)
+CHARSET_RE = re.compile(r"charset\s*=\s*[\"']?([\w.-]+)", re.IGNORECASE)
 
 # A real browser will not turn these into a usable page, so do not pay for it.
 NO_BROWSER_STATUSES = frozenset({400, 404, 410})
@@ -177,6 +177,10 @@ def wait_for_tor_light(session: requests.Session, delay: float = 30.0,
     while not stop_event.is_set():
         if deadline is not None and time.time() >= deadline:
             return False
+        if deadline is not None:
+            wait = min(wait, max(0.0, deadline - time.time()))
+            if wait <= 0:
+                return False  # do not overshoot --max-hours by a long backoff sleep
         stop_event.wait(wait)
         if stop_event.is_set():
             return False
@@ -237,7 +241,10 @@ def fetch_light(session: requests.Session, url: str) -> LightResult:
         else:
             r.close()
             return done(final_url=current, html="", responses=responses,
-                        error="TooManyRedirects")
+                        error="TooManyRedirects",
+                        # The last status keeps this a page-level failure, not a
+                        # network one (no Tor health probe for a redirect loop).
+                        status_code=responses[-1][1] if responses else None)
 
         with r:
             headers = _headers(r)
@@ -327,6 +334,8 @@ def needs_browser(result: LightResult, link_count: int,
         return False  # e.g. a redirect off onion space: the browser must not see it
     if browser_tried:
         return False  # already failed once with a browser: never pay for both tiers again
+    if result.error == "TooManyRedirects":
+        return False  # a redirect loop is not fixed by another user agent
     if result.error:
         if result.status_code in NO_BROWSER_STATUSES:
             return False  # 404/410 stay 404 in a browser too

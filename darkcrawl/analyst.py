@@ -69,13 +69,6 @@ class AnalystDB:
             self.conn.commit()
             return cur
 
-    def _write_returning(self, sql, params=()):
-        """Run a write and return its RETURNING row (lastrowid is stale after an upsert)."""
-        with self.lock:
-            row = self.conn.execute(sql, params).fetchone()
-            self.conn.commit()
-            return row
-
     # ------------------------------------------------------------ labels
     def set_label(self, domain: str, category: str, predicted: str | None):
         self._write("INSERT INTO labels (domain, category, predicted, labelled_at) VALUES (?, ?, ?, ?) "
@@ -96,11 +89,17 @@ class AnalystDB:
             value = value.lower()
         if not value:
             raise ValueError("empty watch value")
-        row = self._write_returning(
-            "INSERT INTO watchlist (kind, value, note, created_at) VALUES (?, ?, ?, ?) "
-            "ON CONFLICT(kind, value) DO UPDATE SET note = excluded.note RETURNING id",
-            (kind, value, note or None, time.time()))
-        return row[0] if row else 0
+        with self.lock:
+            self.conn.execute(
+                "INSERT INTO watchlist (kind, value, note, created_at) VALUES (?, ?, ?, ?) "
+                "ON CONFLICT(kind, value) DO UPDATE SET note = excluded.note",
+                (kind, value, note or None, time.time()))
+            # Select instead of RETURNING: lastrowid is stale after the upsert, and
+            # this keeps old SQLite versions working.
+            row = self.conn.execute("SELECT id FROM watchlist WHERE kind = ? AND value = ?",
+                                    (kind, value)).fetchone()
+            self.conn.commit()
+            return row[0]
 
     def remove_watch(self, watch_id: int):
         self._write("DELETE FROM watchlist WHERE id = ?", (watch_id,))

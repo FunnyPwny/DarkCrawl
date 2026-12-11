@@ -6,6 +6,8 @@ import time
 from .codes import State
 from .db_schema import FRONTIER_UPSERT, SCHEME_NAMES, STATE_CODES, StoreBase, locked
 
+CAP_SKIP_REASON = "max-per-host"  # frontier.last_error marker (see reopen_cap_skipped)
+
 
 class FrontierStore(StoreBase):
     """Mixin for Database; methods use self.conn and self.lock."""
@@ -99,12 +101,16 @@ class FrontierStore(StoreBase):
             "site-first": "w.done_count ASC, (w.last_fetched_at IS NULL) DESC, "
                           "w.last_fetched_at, f.depth, f.page_id",
             "popular": "f.priority DESC, f.depth, f.page_id",
+            "wiki": "COALESCE(y.score, 0) DESC, (w.last_fetched_at IS NULL) DESC, "
+                    "w.last_fetched_at, f.depth, f.page_id",
         }
+        yield_join = (" LEFT JOIN host_yield y ON y.site_id = p.site_id"
+                      if strategy == "wiki" else "")
         sql = (
             "SELECT f.page_id, p.scheme, w.domain, p.path, f.depth "
             "FROM frontier f "
             "JOIN pages p ON p.id = f.page_id "
-            "JOIN wiki w ON w.id = p.site_id "
+            "JOIN wiki w ON w.id = p.site_id" + yield_join + " "
             f"WHERE {' AND '.join(conditions)} "
             f"ORDER BY {orders.get(strategy, orders['shallow'])} LIMIT ?"
         )
@@ -181,6 +187,31 @@ class FrontierStore(StoreBase):
             strategy, now))
 
     @locked
+    def skip_for_cap(self, page_id: int):
+        """Park a page because its host reached --max-per-host this run."""
+        self.conn.execute(
+            "UPDATE frontier SET state = ?, last_error = ? WHERE page_id = ?",
+            (STATE_CODES[State.SKIPPED], CAP_SKIP_REASON, page_id))
+
+    @locked
+    def reopen_cap_skipped(self) -> int:
+        """Reopen pages parked by --max-per-host in a previous run.
+
+        The cap is per run (the fetched-per-host counter starts at zero), so a
+        skipped page must not stay terminal forever.
+        """
+        cur = self.conn.execute(
+            "UPDATE frontier SET state = ?, last_error = NULL WHERE state = ? AND last_error = ?",
+            (STATE_CODES[State.PENDING], STATE_CODES[State.SKIPPED], CAP_SKIP_REASON))
+        return cur.rowcount
+
+    @locked
+    def page_state(self, page_id: int) -> str | None:
+        row = self.conn.execute("SELECT state FROM frontier WHERE page_id = ?",
+                                (page_id,)).fetchone()
+        return row[0] if row else None
+
+    @locked
     def set_state(self, page_id: int, state: str):
         if state == "done":
             # A successful crawl clears earlier transient failures.
@@ -231,7 +262,7 @@ class FrontierStore(StoreBase):
     @locked
     def reset_running(self) -> int:
         cur = self.conn.execute(
-            "UPDATE frontier SET state = ? WHERE state = ?",
+            "UPDATE frontier SET state = ?, browser_tried = 0 WHERE state = ?",
             (STATE_CODES[State.PENDING], STATE_CODES[State.RUNNING]),
         )
         return cur.rowcount
@@ -304,6 +335,8 @@ class FrontierStore(StoreBase):
         lifted for the affected hosts.
         """
         errors = sorted(errors)
+        if not errors:
+            return 0  # an empty IN () is a syntax error on older SQLite
         marks = ",".join("?" * len(errors))
         where = f"f.state = ? AND f.last_error IN ({marks})"
         params = (STATE_CODES[State.FAILED], *errors)
@@ -391,6 +424,7 @@ class FrontierStore(StoreBase):
     @locked
     def retry_captcha(self) -> int:
         self._clear_backoff_for("captcha")
+        self._clear_last_crawled("f.state = ?", (STATE_CODES[State.CAPTCHA],))
         cur = self.conn.execute(
             """UPDATE frontier SET state = ?, retries = 0, browser_tried = 0,
                       last_error = NULL

@@ -1,6 +1,5 @@
 """Triage results: categories, identifiers, clusters, flags, wallets, triage history, watchlist re-checks and the mirror budget."""
 import json
-import sqlite3
 
 from .codes import State
 from .db_schema import STATE_CODES, StoreBase, locked
@@ -221,6 +220,38 @@ class TriageStore(StoreBase):
         return len(rows)
 
     @locked
+    def refresh_langs(self, limit: int = 0) -> int:
+        """Requeue homepages whose stored language may be an old normalised value.
+
+        Collection now keeps the raw ``<html lang>``; older rows cannot be
+        un-normalised, so a fresh fetch is the only way to recover the original.
+        Only hosts that already have a language are touched. ``directories.
+        last_crawled`` is reset so the recrawl window does not skip them.
+        Returns the number of homepages requeued.
+        """
+        rows = self.conn.execute(
+            "SELECT p.id, p.site_id FROM pages p JOIN frontier f ON f.page_id = p.id "
+            "WHERE p.path = '/' AND f.state = ? AND p.lang IS NOT NULL AND p.lang != ''",
+            (STATE_CODES[State.DONE],)).fetchall()
+        if not rows:
+            return 0
+        inbound = self.inbound_host_counts()
+        rows.sort(key=lambda r: -inbound.get(r[1], 0))
+        if limit:
+            rows = rows[:limit]
+        for i in range(0, len(rows), 500):
+            chunk = rows[i:i + 500]
+            self.conn.executemany(
+                "UPDATE frontier SET state = ?, retries = 0, browser_tried = 0, "
+                "last_error = NULL WHERE page_id = ?",
+                [(STATE_CODES[State.PENDING], pid) for pid, _sid in chunk])
+            self.conn.executemany(
+                "UPDATE directories SET last_crawled = 0 WHERE site_id = ? AND path = '/'",
+                [(sid,) for _pid, sid in chunk])
+            self.conn.commit()
+        return len(rows)
+
+    @locked
     def mirror_budget_sites(self) -> set:
         """Site ids whose deep pages are not crawled (another family member is)."""
         return {sid for (sid,) in self._optional(
@@ -270,10 +301,8 @@ class TriageStore(StoreBase):
     @locked
     def host_category_map(self) -> dict:
         """domain -> (category, score, method); empty if never categorised."""
-        try:
-            rows = self.conn.execute(
-                "SELECT w.domain, c.category, c.score, c.method "
-                "FROM host_categories c JOIN wiki w ON w.id = c.site_id").fetchall()
-        except sqlite3.OperationalError:  # read-only DB opened before the table existed
-            return {}
+        # Read-only DB opened before the table existed: an empty view, not a lock.
+        rows = self._optional(
+            "SELECT w.domain, c.category, c.score, c.method "
+            "FROM host_categories c JOIN wiki w ON w.id = c.site_id")
         return {d: (cat, score, method) for d, cat, score, method in rows}

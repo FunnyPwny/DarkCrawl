@@ -114,8 +114,7 @@ def drain_network_log(driver) -> list:
             driver._darkcrawl_request_urls = request_urls
         except Exception:
             pass
-    cookie_headers = []
-    statuses = {}
+    cookie_headers = []  # (url, status, set-cookie) captured at the hop that sent it
     for entry in driver.get_log("performance"):
         try:
             message = json.loads(entry["message"])["message"]
@@ -126,21 +125,22 @@ def drain_network_log(driver) -> list:
         if method == "Network.requestWillBeSent":
             request_urls[params.get("requestId")] = (params.get("request") or {}).get("url")
         elif method == "Network.responseReceivedExtraInfo":
-            statuses[params.get("requestId")] = params.get("statusCode")
+            # CDP reuses one requestId for a whole redirect chain: resolve the
+            # URL and status *now*, or a later hop overwrites this one.
+            url = request_urls.get(params.get("requestId"))
+            status = params.get("statusCode")
             for key, value in (params.get("headers") or {}).items():
                 if key.lower() == "set-cookie" and isinstance(value, str):
-                    cookie_headers.append((params.get("requestId"), value))
+                    cookie_headers.append((url, status, value))
         elif method == "Network.responseReceived":
             response = params.get("response")
             if not response:
                 continue
             request_urls.setdefault(params.get("requestId"), response.get("url"))
             responses.append((response.get("url"), response.get("status"), params.get("type")))
-    for request_id, header in cookie_headers:
-        url = request_urls.get(request_id)
+    for url, status, header in cookie_headers:
         if url and onion_http(url) and rescue_secure_cookies(driver, url, header):
-            status = statuses.get(request_id) or 0
-            if 300 <= status < 400:
+            if 300 <= (status or 0) < 400:
                 # Chrome followed this redirect before the cookies it sets could be
                 # re-planted (e.g. Anubis's pass-challenge -> page): load again.
                 try:

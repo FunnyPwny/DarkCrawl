@@ -47,7 +47,6 @@ _ERROR_PHRASES = (r"bad gateway|service unavailable|forbidden|not found|gateway 
 _ERROR_TITLE_RE = re.compile(
     rf"^\s*(?:[1-5]\d{{2}}\s*(?:{_ERROR_PHRASES})?\s*$|(?:{_ERROR_PHRASES})\s*[.!]?\s*$)",
     re.IGNORECASE)
-_REPEAT_RE = re.compile(r"\S+")
 
 
 def collapse_repeats(text: str, max_repeats: int = 3) -> str:
@@ -63,10 +62,14 @@ def collapse_repeats(text: str, max_repeats: int = 3) -> str:
     return " ".join(out)
 
 
+_ONION_ONLY_TITLE_RE = re.compile(
+    r"^\s*(?:https?://)?[a-z2-7]{56}\.onion(?::\d+)?(?:/\S*)?\s*$", re.IGNORECASE)
+
+
 def is_placeholder_title(title: str) -> bool:
     """True for titles that describe a challenge, an error page or a bare onion address."""
-    if ".onion" in title.lower() and len(title) < 120:
-        return True
+    if _ONION_ONLY_TITLE_RE.match(title):
+        return True  # a title that merely mentions .onion ("Best .onion directory") is real
     return bool(_CHALLENGE_TITLE_RE.search(title) or _ERROR_TITLE_RE.search(title))
 
 
@@ -203,13 +206,16 @@ def icon_urls(html: str, page_url: str) -> list[str]:
     except Exception:  # a malformed page yields no icon, never an error
         pass
     found = []
+    page_canonical = _canonical_onion_url(page_url)
     for href in parser.hrefs[:config.ICON_CANDIDATES]:
+        if not href or href.strip() in ("", "#"):
+            continue  # <link rel="icon"> with no real href means the page itself
         try:
             url = urljoin(page_url, href)
         except ValueError:
             continue
         canonical = _canonical_onion_url(url)
-        if canonical and canonical not in found:
+        if canonical and canonical != page_canonical and canonical not in found:
             found.append(canonical)
     fallback = _canonical_onion_url(urljoin(page_url, "/favicon.ico"))
     if fallback and fallback not in found:
@@ -360,8 +366,11 @@ LANG_ALIASES = {"us": "en", "gb": "en", "jp": "ja", "cn": "zh", "cmn": "zh", "yu
 def normalize_lang(raw: str | None) -> str | None:
     """Primary language of a BCP 47 tag: "en-US", "en_us", "EN-en", "us" -> "en".
 
-    Region and script are dropped (they split one language into many buckets);
-    placeholders ("${lang}"), "zxx"/"und"/"mul" and unknown codes give None.
+    Region and script are dropped (they split one language into many buckets).
+    Two-letter codes must be a known ISO 639-1 code. Three-letter codes are kept
+    on purpose -- a niche language can identify a peculiar site, and zxx/und/
+    mul/mis ("no linguistic content", undetermined, multiple, uncoded) describe
+    the page too. Placeholders ("${lang}") give None.
     """
     if not raw:
         return None
@@ -369,17 +378,30 @@ def normalize_lang(raw: str | None) -> str | None:
     primary = LANG_ALIASES.get(tag.split("-")[0], tag.split("-")[0])
     if len(primary) == 2:
         return primary if primary in ISO_639_1 else None
-    if len(primary) == 3 and primary.isalpha() and primary not in ("zxx", "und", "mul", "mis"):
-        return primary  # ISO 639-2/3 code with no two-letter form (fil, haw, ...)
+    if len(primary) == 3 and primary.isalpha():
+        # Every 3-letter code is kept, zxx/und/mul/mis included: "no linguistic
+        # content", "undetermined", "multiple", "uncoded" describe the page too,
+        # and a niche language can identify a peculiar site.
+        return primary
     return None
 
 
+MAX_LANG_CHARS = 64
+
+
 def extract_lang(html: str) -> str | None:
-    """The document language from the <html lang=...> attribute, if present."""
+    """The document language exactly as declared in <html lang=...>, cleaned and capped.
+
+    Deliberately *not* normalised: collection keeps what the site says, and the
+    analysis layer (host_langs, exports, explorer) normalises and filters on read.
+    """
     if not html:
         return None
     match = LANG_RE.search(html[:2000])
-    return normalize_lang(match.group(1)) if match else None
+    if not match:
+        return None
+    raw = clean_text(match.group(1))[:MAX_LANG_CHARS].strip()
+    return raw or None
 
 
 # JavaScript executed through Selenium without importing selenium here.

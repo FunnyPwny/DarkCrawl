@@ -69,8 +69,8 @@ def export_pages_csv(db: Database, path: str):
         with open(tmp, "w", newline="", encoding="utf-8") as f:
             writer = csv.writer(f)
             writer.writerow(["url", "site", "title", "depth", "state"])
-            for row in db.page_nodes():
-                writer.writerow(_row(row[:5]))
+            for row in db.iter_page_nodes():  # stream: millions of pages
+                writer.writerow(_row(row[1:6]))  # drop the page id
                 count += 1
     logging.info("Wrote pages CSV to %s (%d pages)", path, count)
 

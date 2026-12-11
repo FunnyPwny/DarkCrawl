@@ -39,7 +39,10 @@ class GraphStore(StoreBase):
             "(src_page_id, dst_page_id, src_site_id, dst_site_id, seen_at, kind, anchor, first_seen) "
             "VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
             "ON CONFLICT(src_page_id, dst_page_id) DO UPDATE SET "
-            "seen_at = excluded.seen_at, kind = excluded.kind, "
+            "seen_at = excluded.seen_at, "
+            # Redirect provenance is not overwritten by a later plain link.
+            "kind = CASE WHEN links.kind = 'redirect' AND excluded.kind != 'redirect' "
+            "            THEN links.kind ELSE excluded.kind END, "
             "anchor = COALESCE(excluded.anchor, links.anchor)",
             params,
         )

@@ -194,7 +194,8 @@ class TestTriage(unittest.TestCase):
     def test_language_normalisation(self):
         for raw, lang in (("en-US", "en"), ("EN-en", "en"), ("en_US", "en"), ("us", "en"),
                           ("zh-Hant-TW", "zh"), ("cmn-Hans", "zh"), ("pt-BR", "pt"),
-                          ("eq-PZ", None), ("${lang}", None), ("zxx", None), ("fil", "fil")):
+                          ("eq-PZ", None), ("${lang}", None), ("zxx", "zxx"),
+                          ("und", "und"), ("mul", "mul"), ("fil", "fil")):
             self.assertEqual(parsing.normalize_lang(raw), lang, raw)
         sid = self.db.site_id(HOST_A, NOW)
         for path, lang in (("/", "en-US"), ("/a", "en"), ("/b", "EN-en"), ("/c", "ru")):
@@ -366,6 +367,9 @@ class TestAnalystWatchReports(unittest.TestCase):
         # Base58 case carries meaning; e-mail case does not.
         self.assertFalse(identifier_matches("btc", "1Abc", "1abc"))
         self.assertTrue(identifier_matches("email", "Shop@X", "shop@x"))
+        # Bech32 is case-insensitive (and stored lowercased).
+        bech = "bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq"
+        self.assertTrue(identifier_matches("btc", bech, bech.upper()))
 
     def test_wallet_amount_tolerates_null_and_junk(self):
         from darkcrawl.wallets import _amount

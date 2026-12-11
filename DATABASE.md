@@ -10,7 +10,8 @@ This is a private, single-user database.
 Schema changes are applied on open with `PRAGMA user_version` migrations
 (`MIGRATIONS` in `db_schema.py`): an older database is upgraded in place, and
 the upgrade is deferred (read-only access continues) when another process holds
-the write lock or the file is read-only.
+the write lock or the file is read-only. Any column added to **any** table needs
+a migration entry: `CREATE TABLE IF NOT EXISTS` never alters an existing table.
 
 ## Contents
 
@@ -96,7 +97,7 @@ and `MAX_DEPTH` to 10; `--config` accepts only `config.TUNABLES`.
 | `path` | TEXT | Canonical path, including sorted non-tracking query. |
 | `content_hash` | TEXT | SHA-256 of the last fetched body. A fingerprint, **not** the body: detects page changes on recrawl and identical content (mirrors/clones) across hosts. |
 | `content_bytes` | INTEGER | Size in bytes of the last fetched body. |
-| `lang` | TEXT | Document language from `<html lang=…>`, if present. |
+| `lang` | TEXT | Document language from `<html lang=…>`, raw and capped at 64 characters (normalised when analysed, see TRIAGE.md). |
 | — | UNIQUE | `(site_id, scheme, path)`. |
 
 ### `directories` — last known status per page identity

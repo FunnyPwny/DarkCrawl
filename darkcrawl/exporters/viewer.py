@@ -237,7 +237,7 @@ _HTML_TEMPLATE = """<!doctype html>
     ty = H / 2 - k * (miny + maxy) / 2;
     apply();
   }
-  function focusNode(n) { zoomAt(2.2, n.x, n.y); }
+  function focusNode(n) { zoomAt(2.2, tx + k * n.x, ty + k * n.y); }
   fit();
 
   svg.addEventListener("wheel", function (e) {

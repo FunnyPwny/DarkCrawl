@@ -26,6 +26,7 @@ VIZ_NS = "http://www.gexf.net/1.2draft/viz"
 def atomic_output(path: str):
     """Write to a temp file in the same directory, then replace atomically."""
     target = os.path.abspath(path)
+    os.makedirs(os.path.dirname(target), exist_ok=True)  # a new output directory is fine
     fd, tmp = tempfile.mkstemp(prefix=".darkcrawl-", dir=os.path.dirname(target))
     os.close(fd)
     try:

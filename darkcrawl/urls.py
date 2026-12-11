@@ -1,5 +1,6 @@
 # urls.py
 import base64
+import functools
 import hashlib
 import re
 import unicodedata
@@ -30,7 +31,7 @@ def _unquote_path(path: str) -> str:
         if i % 2:
             out.append(part.upper())  # reserved escape: keep %XX
             continue
-        decoded = unquote(part)
+        decoded = unquote(part).replace("%", "%25")  # a leftover % would decode next pass
         out.append("".join(
             ch if unicodedata.category(ch)[0] != "C"
             else "".join(f"%{b:02X}" for b in ch.encode("utf-8"))
@@ -38,6 +39,7 @@ def _unquote_path(path: str) -> str:
     return "".join(out)
 
 
+@functools.lru_cache(maxsize=65536)
 def is_v3_onion(host: str) -> bool:
     """Check the format and checksum of a v3 onion hostname (rend-spec-v3)."""
     host = (host or "").lower()
@@ -69,6 +71,25 @@ def is_crawlable_url(url: str) -> bool:
             and port in (None, 80 if p.scheme == "http" else 443))
 
 
+def _remove_dot_segments(path: str) -> str:
+    """RFC 3986 §5.2.4: /a/../b -> /b, /a/./b -> /a/b."""
+    out: list[str] = []
+    for segment in path.split("/"):
+        if segment in ("", "."):
+            continue
+        if segment == "..":
+            if out:
+                out.pop()
+            continue
+        out.append(segment)
+    leading = path.startswith("/")
+    trailing = path.endswith(("/", "/.", "/.."))
+    result = ("/" if leading else "") + "/".join(out)
+    if trailing and result and not result.endswith("/"):
+        result += "/"
+    return result or ("/" if leading else "")
+
+
 def canonical_path(parsed) -> str:
     """Normalise a URL path+query so equivalent pages share one DB identity.
 
@@ -81,11 +102,21 @@ def canonical_path(parsed) -> str:
     if params:
         raw = f"{raw};{params}"
     path = _unquote_path(raw)
-    path = SLASH_RE.sub("/", path)
-    if not path.startswith("/"):
-        path = "/" + path
-    if len(path) > 1 and path.endswith("/"):
-        path = path.rstrip("/") or "/"
+    # Fixed point: stripping a trailing ";" can expose a trailing "/" or "."
+    # that the previous step already normalised ("./%3b" -> "/." -> "/").
+    for _ in range(5):
+        cleaned = _remove_dot_segments(path)
+        cleaned = SLASH_RE.sub("/", cleaned)
+        if not cleaned.startswith("/"):
+            cleaned = "/" + cleaned
+        if len(cleaned) > 1 and cleaned.endswith("/"):
+            cleaned = cleaned.rstrip("/") or "/"
+        if cleaned.endswith(";"):
+            # An empty trailing ;param is dropped by urlparse on the next pass.
+            cleaned = cleaned.rstrip(";") or "/"
+        if cleaned == path:
+            break
+        path = cleaned
 
     pairs = []
     for key, value in parse_qsl(parsed.query, keep_blank_values=True):

@@ -406,6 +406,7 @@ Useful companions (all local; see TRIAGE.md §10–13):
 | Flag | What it does |
 | --- | --- |
 | `--refresh-roots [N]` | Requeue the homepage of hosts crawled before excerpts / identifiers / redirects were recorded, most linked first. |
+| `--refresh-langs [N]` | Requeue the homepage of hosts with a stored language so the raw `<html lang>` is collected again (old rows hold normalised values); N limits how many. |
 | `--search-seeds WHAT` | Seed from onion search engines: `letters` (a-z) or comma-separated queries. Queues new onions as depth-0 seeds; result pages are light-only and not stored. |
 | `--search-seeds-full` | Paginate each letter up to `--search-seeds-max-pages` (default: page 1 only). |
 | `--search-seeds-max-pages N` / `--search-seeds-max-new N` | Result pages per query / new hosts per query (defaults 10 / 200). |
@@ -559,6 +560,7 @@ crawler/
 │   ├── codes.py          named constants: page states, progress tags, Tor errors
 │   ├── runtime.py        stop event / signal handling
 │   ├── seed_search.py    onion search-engine seeding (--search-seeds)
+│   ├── search_engines.example.toml   engine list template
 │   ├── tor_manager.py    managed Tor instances, bridge config, --tor-check doctor
 │   ├── cli.py            argument parsing and main()
 │   └── web/              read-only web explorer (python -m darkcrawl.web)
@@ -576,7 +578,6 @@ crawler/
 ├── pyproject.toml, requirements.txt
 ├── config.example.toml, config.toml   tunable template / active overrides
 ├── tor_bridges.example.toml   bridge list template for managed Tor
-├── search_engines.example.toml   engine list template for --search-seeds
 ├── LICENSE               MIT
 └── README.md, DATABASE.md, TRIAGE.md, SECURITY_ANALYSIS.md, HISTORY.md, TESTS.md
 ```

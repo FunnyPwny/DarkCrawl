@@ -45,6 +45,7 @@ def export_gexf(db: Database, path: str, top: int = 0, min_weight: int = 1):
             "size": data.get("size", 8.0),
             "color": _hex_rgb(data.get("color", GREY)),
         }
+    _clean_graph(viz)
     with atomic_output(path) as tmp:
         nx.write_gexf(viz, tmp)
         _declare_ints(tmp, 'type="long"', 'type="integer"', "<nodes")
@@ -53,6 +54,7 @@ def export_gexf(db: Database, path: str, top: int = 0, min_weight: int = 1):
 
 def export_graphml(db: Database, path: str, top: int = 0, min_weight: int = 1):
     G = filter_host_graph(build_host_graph(db), top, min_weight)
+    _clean_graph(G)
     with atomic_output(path) as tmp:
         nx.write_graphml(G, tmp)
         _declare_ints(tmp, 'attr.type="long"', 'attr.type="int"', "<graph ")
@@ -70,6 +72,23 @@ _XML_INVALID_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ufffe\uffff]")
 
 def _xml_attr(value: Any) -> str:
     return quoteattr(_XML_INVALID_RE.sub("", str(value)))
+
+
+def _clean_graph(G):
+    """Strip XML-invalid characters from string attributes (legacy/imported titles)."""
+    for data in G.nodes.values():
+        for key, value in list(data.items()):
+            if isinstance(value, str):
+                data[key] = _XML_INVALID_RE.sub("", value)
+            elif isinstance(value, dict):
+                for k, v in list(value.items()):
+                    if isinstance(v, str):
+                        value[k] = _XML_INVALID_RE.sub("", v)
+    for _u, _v, data in G.edges(data=True):
+        for key, value in list(data.items()):
+            if isinstance(value, str):
+                data[key] = _XML_INVALID_RE.sub("", value)
+    return G
 
 def export_pages(db: Database, path: str):
     """Page-level GEXF (one node per page), streamed straight from the DB.
@@ -124,7 +143,7 @@ def export_dynamic(db: Database, path: str, top: int = 0, min_weight: int = 1):
     latest sighting overall): playback shows the network growing, instead of 98% of
     edges blinking for a zero-width instant.
     """
-    G = filter_host_graph(build_host_graph(db), top, min_weight)
+    G = _clean_graph(filter_host_graph(build_host_graph(db), top, min_weight))
     times = [d[k] for _, d in G.nodes(data=True)
              for k in ("first_seen", "last_seen") if d.get(k) is not None]
     times += [d[k] for _, _, d in G.edges(data=True)

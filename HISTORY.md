@@ -35,7 +35,7 @@ to triage, exports and a local explorer.
 - **Data:** about 60,000 sites, 12 million pages and 60 million links, held in one
   SQLite database of about 10 GB. About 4.5 million pages are still pending (last
   measured on 4 December).
-- **Code:** a package of about 46 modules and 326 offline tests, with a security
+- **Code:** a package of about 46 modules and 348 offline tests, with a security
   analysis (`SECURITY_ANALYSIS.md`). `ruff` and `mypy` are clean.
 - **Tor:** the system daemon, or managed bridge instances started by the crawler
   (`tor_manager.py`) from `tor_bridges.toml`; `--tor-check` reports which
@@ -134,5 +134,43 @@ fetched and stored images of newly flagged hosts are dropped.
 - **Seeding and wallets**: quick and full seed passes keep separate cursors, an
   expired cooldown no longer aborts an engine, and Electrum replies are
   validated and committed incrementally.
+- **Packaging**: `packages.find` ships every subpackage (including `exporters`)
+  and the search-engine template is package data, so a non-editable
+  `pip install .` works.
+- **Language data**: the crawler stores the raw `<html lang=…>` declaration
+  (cleaned, capped) and normalises only when reading, so collection never
+  discards what a site declares. Older rows hold normalised values that cannot
+  be un-normalised (raw HTML is never kept), so `--refresh-langs` requeues those
+  homepages to recover the original declaration on the next fetch.
 - **Docs and tests**: `DATABASE.md`, `SECURITY_ANALYSIS.md`, `README.md`,
   `TESTS.md` and this file updated. 326 offline tests; `ruff` and `mypy` clean.
+
+## 2026-12-11 — packaging, language fidelity, more hardening (v3.3.2)
+
+- **Packaging**: `packages.find` now ships every subpackage (including
+  `exporters`) and the search-engine template is package data, so a
+  non-editable `pip install .` works (verified from a built wheel).
+- **Language data**: the crawler stores the raw `<html lang=…>` declaration
+  (cleaned, capped) and normalises only when reading; every 3-letter code is
+  kept, `zxx`/`und`/`mul`/`mis` included. `--refresh-langs [N]` requeues
+  homepages whose stored language predates this.
+- **Identity rules**: canonical paths stay idempotent for `;params`, control
+  escapes and a trailing empty `;`; one crawlable-URL rule (v3 onion, default
+  port) governs links, browser redirects and icon fetches.
+- **Crawl loop**: browser-rendered 4xx pages are not stored, a clearable
+  challenge always escalates, a retry after a browser error can use the browser
+  again, and refused pages no longer consume the `--max-per-host` budget.
+- **Audit fixes**: seed links are capped before rows are created and per-mode
+  cursors are separate; expired cooldowns do not abort a pass; the response
+  cache is bounded by body bytes with clear-generation protection; redirect-hop
+  cookies are attributed to the right hop; pages CSV streams; link existence
+  checks are batched; schema migrations roll back on failure; managed Tor
+  instance directories, ports and shutdown are race-free.
+- **Final review**: read-only or write-locked databases open again (schema DDL
+  is deferred like migrations); `--compact` handles `#`, `?` and `%` in paths;
+  analyst writes are disabled when the explorer is bound off-loopback; only the
+  final page URL counts as crawled; Bitcoin addresses are validated before an
+  Electrum query; all XML exports strip invalid characters; every CSV export
+  neutralises spreadsheet formulas; unclosed or corrupt memo entries rebuild
+  correctly; and `--strategy wiki` works in the shared selector.
+- **Docs and tests**: 348 offline tests; `ruff` and `mypy` clean.

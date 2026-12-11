@@ -25,3 +25,8 @@ tor_status.json
 
 # Docs
 TOR_BRIDGES_REPORT.md
+
+# packaging build artifacts
+build/
+dist/
+*.egg-info/

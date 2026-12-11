@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 
 from .common import atomic_output
 from .graph import _graph_metrics, build_host_graph
+from .tables import _cell
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from ..db import Database
@@ -56,7 +57,7 @@ def export_analysis(db: Database, path: str, top_n: int = 50) -> None:
                     if writer is None:
                         writer = csv.DictWriter(fh, fieldnames=list(r))
                         writer.writeheader()
-                    writer.writerow(r)
+                    writer.writerow({k: _cell(v) for k, v in r.items()})
         logging.info("Wrote analysis node table to %s (%d hosts, %s)",
                      path, n, m["backend"])
         return

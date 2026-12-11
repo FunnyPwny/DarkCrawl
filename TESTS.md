@@ -20,7 +20,7 @@ Useful variants:
 .venv/bin/mypy darkcrawl                               # baseline: 0 known errors
 ```
 
-Current suite size: **326 tests** across 11 test modules (`tests/test_*.py`), plus shared fixtures in `tests/helpers.py`.
+Current suite size: **348 tests** across 11 test modules (`tests/test_*.py`), plus shared fixtures in `tests/helpers.py`.
 
 ## Conventions and safety
 
@@ -33,17 +33,17 @@ Current suite size: **326 tests** across 11 test modules (`tests/test_*.py`), pl
 
 | Module | Tests | Focus |
 | --- | ---: | --- |
-| `tests/test_captcha_parsing.py` | 42 | CAPTCHA/challenge detection, URL/path canonicalization, HTML/DOM parsing, fetch redirect safety, Tor probe, title cleanup. |
-| `tests/test_cli.py` | 20 | `--config` loading/validation, progress/console output safety, CLI flags, retry windows, read-only stats/export paths. |
-| `tests/test_crawl.py` | 41 | Crawl loop behavior: escalation, retries/backoff, Tor-down handling, CAPTCHA handling, browser thread isolation, sandbox args, frontier/link recording. |
-| `tests/test_database.py` | 34 | SQLite schema/queries, frontier fairness/cooldown/backoff, retry windows, metadata/history, compaction, title history/cleanup, CAPTCHA contexts. |
+| `tests/test_captcha_parsing.py` | 44 | CAPTCHA/challenge detection, URL/path canonicalization, HTML/DOM parsing, fetch redirect safety, Tor probe, title cleanup. |
+| `tests/test_cli.py` | 21 | `--config` loading/validation, progress/console output safety, CLI flags, retry windows, read-only stats/export paths. |
+| `tests/test_crawl.py` | 43 | Crawl loop behavior: escalation, retries/backoff, Tor-down handling, CAPTCHA handling, browser thread isolation, sandbox args, frontier/link recording. |
+| `tests/test_database.py` | 41 | SQLite schema/queries, frontier fairness/cooldown/backoff, retry windows, metadata/history, compaction, title history/cleanup, CAPTCHA contexts. |
 | `tests/test_docs.py` | 11 | Documentation drift guard: CLI/web flags, categories/methods/timeouts, API routes, named tests, relative links, HISTORY doc list. |
-| `tests/test_exports.py` | 14 | GEXF/GraphML/JSON/CSV/timeline/HTML exports, filtered graphs, community attributes, dynamic graph spells, file safety. |
-| `tests/test_icons.py` | 45 | Icon candidate parsing, byte/signature/size acceptance, identicons, fetch/storage rules, CSAM/triage gating, lock/stop behavior. |
-| `tests/test_seed_search.py` | 16 | Search-engine seeding, pagination/caps, resume state, cooldowns, engine-file validation, excerpt-skip rules. |
+| `tests/test_exports.py` | 15 | GEXF/GraphML/JSON/CSV/timeline/HTML exports, filtered graphs, community attributes, dynamic graph spells, file safety. |
+| `tests/test_icons.py` | 46 | Icon candidate parsing, byte/signature/size acceptance, identicons, fetch/storage rules, CSAM/triage gating, lock/stop behavior. |
+| `tests/test_seed_search.py` | 21 | Search-engine seeding, pagination/caps, resume state, cooldowns, engine-file validation, excerpt-skip rules. |
 | `tests/test_tor.py` | 28 | Managed bridge config, transport probe, torrc generation, parallel pool/doctor startup, stall diagnostics, redaction, doctor report. |
 | `tests/test_triage.py` | 32 | Categorization rules (incl. CSAM/manual labels), language/identifier extraction, operator/mirror/phishing clustering, watch/alerts/reports, wiki yield. |
-| `tests/test_web.py` | 43 | Read-only explorer data layer, graph snapshot/search, API endpoints, CSRF/header guards, static serving, report/download, CSAM excerpt withholding. |
+| `tests/test_web.py` | 46 | Read-only explorer data layer, graph snapshot/search, API endpoints, CSRF/header guards, static serving, report/download, CSAM excerpt withholding. |
 
 ## Detailed map
 
@@ -52,10 +52,10 @@ Low-level parsing and safety primitives.
 
 - `TestCaptcha` (7): strong/weak CAPTCHA markers, DOM/widget detection, DOM-probe result handling, readability heuristic, proof-of-work prose false positive guard.
 - `TestCaptchaContext` (3): form-context inference (`login`, `register`, mixed, unknown) and JSON context summaries.
-- `TestUrls` (7): canonical path normalization, reserved escape preservation, templated path-pattern detection (numeric/hex/random/paging), seed URL validation, only the scheme's own default port is accepted, canonicalisation is idempotent.
+- `TestUrls` (8): canonical path normalization, reserved escape preservation, templated path-pattern detection (numeric/hex/random/paging), seed URL validation, only the scheme's own default port is accepted, canonicalisation is idempotent (including a random-token fuzz).
 - `TestParsing` (8): anchor/base-href/port extraction, meta-refresh/JS redirect extraction, link/title/lang/provenance extraction, SVG-title ignore, DOM/frame extraction, escalation policy, linear visible-text extraction.
 - `TestBrowser` (1): malformed browser network-log entries are drained safely.
-- `TestFetch` (5): clearnet redirects never requested, onion redirects followed, redirect loops stop, a later failure reports the last URL, a wrong default port is not requested.
+- `TestFetch` (6): clearnet redirects never requested, onion redirects followed, redirect loops stop, a later failure reports the last URL, a wrong default port is not requested, a quoted charset label is honoured.
 - `TestTorProbe` (7): control-port probe, no-circuits means not ready, cookie-auth fallback, reference-host fallback to onion check, all-probes-fail path, no clearnet probing, reference hosts sampled from recent successes.
 - `TestTitles` (4): unclosed title cap, keyword-stuffing collapse for matching, challenge/error/onion titles not stored, title normalization.
 
@@ -64,19 +64,19 @@ Command-line interface and operator-facing output.
 
 - `TestSettingsFile` (6): config overrides reach consumers, invalid TOML/types/unknown/negative values rejected without partial changes, bad CLI config exits, shipped `config.toml` is valid, `config.example.toml` matches `config.TUNABLES`, a SOCKS-port override refreshes the derived proxy URLs.
 - `TestProgress` (5): tag-line format/detail limit, detail colouring, Ctrl-C does not log every queued page, terminal control characters stripped, browser error text kept short and URL-free.
-- `TestCli` (9): stats/exports without crawl, stats is read-only, invalid target rejected, retry-failed window parsing, Tor port flag and session proxy, search-seed flag parsing, seed-standalone vs crawl intent, retry-failed window requeues only the selected window, Tor is prepared once and reused.
+- `TestCli` (10): stats/exports without crawl, stats is read-only, invalid target rejected, retry-failed window parsing, Tor port flag and session proxy, search-seed flag parsing, seed-standalone vs crawl intent, retry-failed window requeues only the selected window, Tor is prepared once and reused, a read-only request refuses a missing database.
 
 ### `tests/test_crawl.py` (40)
 `darkcrawl.crawler.Crawl` behavior and failure isolation.
 
-- `TestCrawl` (40): 404 not escalated; HTTP error escalates once and records history; browser-tried prevents second escalation; network errors not escalated by default; `--retry-network-failures` keeps HTTP errors; network errors retried before failing; onion SOCKS error parsing; onion-offline fails at once; slow onion-offline retried instead of parked; private/unreachable not blamed; Tor-down requeues and stops; Tor recovery resumes; `--light-only` never starts browser; light CAPTCHA skips browser and backs off; readable widget pages indexed/flagged; unreadable challenge blocked; readable page after browser indexed/flagged; solvable PoW escalates/clears; a clearable challenge with a link still escalates; browser CAPTCHA flagged; parallel light workers; worker exception isolated; light fetches continue during browser pass; browser thread does not block light fetches; transient browser failure requeues without sleeping; tab crash requeues without blaming host; repeated tab crashes restart browser; restart due by page budget/age; JS challenge wait; secure cookies replanted on HTTP onion; browser sandbox args; interrupted `running` rows requeued; cross-host redirect recorded; mirror budget respected; homepage excerpt stored; content/anchor recorded; pattern cap limits templated queue; query variants capped while plain paths not counted; commits batched.
+- `TestCrawl` (42): 404 not escalated; HTTP error escalates once and records history; browser-tried prevents second escalation; network errors not escalated by default; `--retry-network-failures` keeps HTTP errors; network errors retried before failing; onion SOCKS error parsing; onion-offline fails at once; slow onion-offline retried instead of parked; private/unreachable not blamed; Tor-down requeues and stops; Tor recovery resumes; `--light-only` never starts browser; light CAPTCHA skips browser and backs off; readable widget pages indexed/flagged; unreadable challenge blocked; readable page after browser indexed/flagged; solvable PoW escalates/clears; a clearable challenge with a link still escalates; browser CAPTCHA flagged; parallel light workers; worker exception isolated; light fetches continue during browser pass; browser thread does not block light fetches; transient browser failure requeues without sleeping; tab crash requeues without blaming host; repeated tab crashes restart browser; restart due by page budget/age; JS challenge wait; secure cookies replanted on HTTP onion; browser sandbox args; interrupted `running` rows requeued; cross-host redirect recorded; mirror budget respected; homepage excerpt stored; content/anchor recorded; pattern cap limits templated queue; query variants capped while plain paths not counted; commits batched; a wrong-port/scheme final page is rejected; a browser 4xx is not stored.
 - `TestCommitTiming` (1): pending batch committed while waiting.
 
 ### `tests/test_database.py` (32)
 Database schema, invariants and maintenance.
 
-- `TestDatabase` (24): existing page lookup writes nothing, scheme-specific directories, fairness rotates hosts, cooldown hides recent hosts, checkpoint/new indexes, host backoff, pending candidates prioritize homepages/diversity, mirror budget skip/reopen, refresh roots requeues hosts without excerpt, browser-tried/retry-failed, retry-failed window scope/backoff, fetch headers/metadata/stats/history, provenance/patterns, run row column order, indexed priority/done count, next pending batch/popular order, CAPTCHA state/history/retry, opening DB read-only and interrupted pages requeued, host edge count matches rows, link first-seen/anchor persistence, content fingerprint storage, clone clusters/min-bytes, host language selection, `seconds_until_pending` reflects backoff.
-- `TestDatabaseOpen` (5): reopening a complete DB writes nothing; missing objects created; pending migrations add missing columns and stamp the version; a failed migration is rolled back; opening does not wait for a locked database.
+- `TestDatabase` (29): existing page lookup writes nothing, scheme-specific directories, fairness rotates hosts, cooldown hides recent hosts, checkpoint/new indexes, host backoff, pending candidates prioritize homepages/diversity, mirror budget skip/reopen, refresh roots requeues hosts without excerpt, browser-tried/retry-failed, retry-failed window scope/backoff, fetch headers/metadata/stats/history, provenance/patterns, run row column order, indexed priority/done count, next pending batch/popular order, CAPTCHA state/history/retry, opening DB read-only and interrupted pages requeued, host edge count matches rows, link first-seen/anchor persistence, content fingerprint storage, clone clusters/min-bytes, host language selection, `seconds_until_pending` reflects backoff, an empty network-retry list is a no-op, redirect provenance is not overwritten, refresh-langs requeues only hosts with a stored language, cap-skipped pages reopen, reset_running clears browser_tried.
+- `TestDatabaseOpen` (7): reopening a complete DB writes nothing; missing objects created; pending migrations add missing columns and stamp the version; a failed migration is rolled back; opening does not wait for a locked database; a read-only non-WAL database opens, a read-only database missing objects opens.
 - `TestCompaction` (2): dry-run changes nothing and apply removes redundancy; apply refuses while DB is locked.
 - `TestTitleHistory` (1): only title changes recorded.
 - `TestTitleCleanup` (1): stored bad titles cleaned by compaction.
@@ -94,12 +94,12 @@ Guards against documentation drift.
 ### `tests/test_exports.py` (13)
 Export formats and export safety.
 
-- `TestExports` (13): all exports produced, integer attributes are not `long`, filtered host-graph exports, streamed page export valid GEXF, community computation deterministic/sorted, analysis JSON/CSV, exports are not private files, clone/lang attributes and reports, host-graph viz attributes, dynamic export has spells/viz, CAPTCHA export/color, snapshot exports, filtering does not mutate the input graph.
+- `TestExports` (14): all exports produced, integer attributes are not `long`, filtered host-graph exports, streamed page export valid GEXF, community computation deterministic/sorted, analysis JSON/CSV, exports are not private files, clone/lang attributes and reports, host-graph viz attributes, dynamic export has spells/viz, CAPTCHA export/color, snapshot exports, filtering does not mutate the input graph, the HTML viewer focuses in view coordinates.
 
 ### `tests/test_icons.py` (42)
 Icon extraction, validation, storage and crawl integration.
 
-- `TestIconParsing` (3): link icons come before favicon and clearnet dropped; no icon link falls back to favicon; malformed HTML never raises.
+- `TestIconParsing` (4): link icons come before favicon and clearnet dropped; no icon link falls back to favicon; malformed HTML never raises.
 - `TestAcceptance` (7): original bytes kept unchanged, multi-size ICO kept whole, GIF accepted, SVG/text refused, truncated image refused, size/pixel limits refuse before decoding, identicon deterministic/per host.
 - `TestFetchIcon` (5): first working candidate wins; oversized download abandoned; candidates capped; an onion redirect is followed; a clearnet redirect or candidate is never requested.
 - `TestIconStorage` (9): flagged hosts never queued/shown, refresh drops images stored before flagging, refresh refuses without triage, refresh stores downloaded icons, hosts not cleared by triage not queued, inline drainer fetches one cleared batch only, inline drainer does nothing before triage, changed candidates requeue a host, an unflagged host is queued again.
@@ -109,7 +109,7 @@ Icon extraction, validation, storage and crawl integration.
 ### `tests/test_seed_search.py` (16)
 Search-engine discovery/seeding.
 
-- `TestSeeder` (10): letters seed new hosts parented to engine home, second run adds nothing, max pages caps fetches, max-new hard cap, state resume skips done letters, engine error stops query without hammering, Retry-After cools engine down, CAPTCHA page cools engine down, custom terms mode, the quick pass does not advance the full cursor.
+- `TestSeeder` (15): letters seed new hosts parented to engine home, second run adds nothing, max pages caps fetches, max-new hard cap, state resume skips done letters, engine error stops query without hammering, Retry-After cools engine down, CAPTCHA page cools engine down, custom terms mode, the quick pass does not advance the full cursor, path-style queries get a query-string pagination, an expired cooldown does not abort the pass, a network error keeps the page and stops the engine, a plain pass reads page 1 only, the audit log keeps the caller's alias across saves.
 - `TestEngineFile` (5): loading engines populates no-excerpt hosts, clearnet/foreign hosts rejected, min query length filters letters, default engines file selection, packaged example file is valid.
 - `TestExcerptSkip` (1): search-engine home gets no excerpt while other hosts do.
 
@@ -134,8 +134,8 @@ Managed Tor processes, bridge configuration and transport diagnostics.
 ### `tests/test_web.py` (31)
 Read-only web explorer and analyst API.
 
-- `TestWebData` (26): host sort handles zero/missing values, hosts page caches order across pages, host summary background rebuild uses its own connection, series rebuild after request DB closed, graph cache skips unchanged rebuild, FTS query safety, FTS dork parsing, successions, graph caps allow large views, edges-among keeps heaviest, snapshot views, corrupt Tor status file handled, graph version follows triage changes, full onion addresses search the domain, cache keys do not collide after decoding, an attempt-less run is not ok, a missing host_text does not hide the category, frontier-only changes invalidate the graph, eval-next wraps around from a random start, concurrent memo misses compute once, in-place page updates invalidate the graph, the unknown category filter matches triage's literal, identifiers survive a missing wallet table, allowed Host names use the bound port, IPv6 and wildcard binds; the eval scan is bounded; host-detail identifiers survive a missing wallet table.
-- `TestWebServer` (16): API endpoints, manual tag round-trip, categories in API/graph, analyst writes need CSRF header, report download, identifier search/detail, global search, successors endpoint, rejects foreign Host header, static files and traversal protection, static assets have no inline styles, frontend escaping guards, chunked POST framing refused, non-object JSON bodies rejected, search index names do not collide, response cache bounded by bytes.
+- `TestWebData` (28): host sort handles zero/missing values, hosts page caches order across pages, host summary background rebuild uses its own connection, series rebuild after request DB closed, graph cache skips unchanged rebuild, FTS query safety, FTS dork parsing, successions, graph caps allow large views, edges-among keeps heaviest, snapshot views, corrupt Tor status file handled, graph version follows triage changes, full onion addresses search the domain, cache keys do not collide after decoding, an attempt-less run is not ok, a missing host_text does not hide the category, frontier-only changes invalidate the graph, eval-next wraps around from a random start, concurrent memo misses compute once, in-place page updates invalidate the graph, the unknown category filter matches triage's literal, identifiers survive a missing wallet table, allowed Host names use the bound port, IPv6 and wildcard binds; the eval scan is bounded; host-detail identifiers survive a missing wallet table, an oversized response is not cached and a cached None is reused, clone data comes from one snapshot.
+- `TestWebServer` (17): API endpoints, manual tag round-trip, categories in API/graph, analyst writes need CSRF header, report download, identifier search/detail, global search, successors endpoint, rejects foreign Host header, static files and traversal protection, static assets have no inline styles, frontend escaping guards, chunked POST framing refused, non-object JSON bodies rejected, search index names do not collide, response cache bounded by bytes, a clear during a compute wins.
 - `TestCsamExcerptWithheld` (1): flagged host excerpt withheld while normal excerpt served.
 
 ## Notes

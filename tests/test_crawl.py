@@ -478,8 +478,9 @@ class TestCrawl(unittest.TestCase):
                                [url], driver=FlakyDriver())
         finally:
             crawler.stop_event.clear()
-        state, _src, _tried, error = self.row(HOST_A)
+        state, _src, tried, error = self.row(HOST_A)
         self.assertEqual((state, error), (STATE_CODES["pending"], "timed out"))
+        self.assertEqual(tried, 0)  # the retry may use the browser again
         retry_at = self.db.conn.execute(
             "SELECT next_retry_at FROM wiki WHERE domain=?", (HOST_A,)).fetchone()[0]
         self.assertGreater(retry_at, time.time() + 20)  # held back, not slept on
@@ -695,6 +696,33 @@ class TestCrawl(unittest.TestCase):
             "JOIN wiki w ON w.id=p.site_id WHERE w.domain=?", (HOST_B,))}
         self.assertEqual(paths, {"/"})
         self.assertEqual(self.db.stats()["links"], 2)  # links are still recorded
+
+    def test_store_page_rejects_wrong_port_and_scheme(self):
+        for i, url in enumerate((f"http://{HOST_A}:8080/x", f"ftp://{HOST_A}/x")):
+            pid = seed(self.db, HOST_A, f"/p{i}")
+            queued = crawler.store_page(self.db, parsing.PageData(
+                url, f'<a href="http://{HOST_B}/y">y</a>', [], None, "light", {}, {}),
+                pid, 0, 2, True, NOW)
+            self.assertEqual(queued, 0)
+            state = self.db.conn.execute(
+                "SELECT state FROM frontier WHERE page_id = ?", (pid,)).fetchone()[0]
+            self.assertEqual(state, STATE_CODES["failed"])
+        self.assertEqual(self.db.conn.execute("SELECT COUNT(*) FROM links").fetchone()[0], 0)
+
+    def test_browser_http_error_is_not_stored(self):
+        c = self._bare_crawl()
+        pid = seed(self.db, HOST_A)
+        item = (pid, "http", HOST_A, "/", 0, f"http://{HOST_A}/")
+        out = {"kind": "ok", "url": f"http://{HOST_A}/", "title": "T",
+               "html": f'<a href="http://{HOST_B}/x">x</a>',
+               "responses": [(f"http://{HOST_A}/", 404, "Document")],
+               "links": {}, "anchors": {}, "challenge": None, "duration": 1.0,
+               "tor_instance": None, "tor_transport": None}
+        c._handle_browser(item, False, out)
+        state = self.db.conn.execute(
+            "SELECT state FROM frontier WHERE page_id = ?", (pid,)).fetchone()[0]
+        self.assertEqual(state, STATE_CODES["failed"])
+        self.assertEqual(self.db.conn.execute("SELECT COUNT(*) FROM links").fetchone()[0], 0)
 
     def test_store_page_keeps_homepage_excerpt(self):
         pid = seed(self.db, HOST_A, "/about")

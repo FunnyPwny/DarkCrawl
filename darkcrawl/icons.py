@@ -8,12 +8,13 @@ document that can carry script.
 import hashlib
 import io
 import logging
-from urllib.parse import urljoin, urlparse
+from urllib.parse import urljoin
 
 from PIL import Image, ImageDraw
 
 from . import config
 from .runtime import stop_event
+from .urls import is_crawlable_url
 
 ICON_SIZE = 32  # identicon size; stored icons keep their own size
 SIGNATURES = (
@@ -69,12 +70,12 @@ def identicon(seed: str) -> bytes:
 
 
 def _onion_http(url: str) -> bool:
-    """True for an http(s) URL on a .onion host: icons never leave the onion network."""
-    try:
-        parsed = urlparse(url)
-    except ValueError:
-        return False
-    return parsed.scheme in ("http", "https") and (parsed.hostname or "").lower().endswith(".onion")
+    """True for a crawlable onion URL (v3 host, http(s), default port).
+
+    Icons never leave the onion network, and the rest of the code applies the
+    same rule, so a redirect cannot reach another service or the clearnet.
+    """
+    return is_crawlable_url(url)
 
 
 def fetch_icon(session, candidates: list) -> tuple[bytes, str] | None:
@@ -173,7 +174,10 @@ def refresh_icons(db, tor_port: int | None = None, workers: int = 4, limit: int 
     def job(item):
         if getattr(local, "session", None) is None:
             local.session = make_session(tor_port)
-        _sid, _domain, candidates = item
+        sid, _domain, candidates = item
+        if not db.icon_host_cleared(sid):
+            # Flagged after the queue was built: never make the request.
+            return item, "flagged"
         return item, fetch_icon(local.session, candidates)
 
     # Only a few downloads are in flight at a time, so a stop request takes effect at
@@ -200,6 +204,9 @@ def refresh_icons(db, tor_port: int | None = None, workers: int = 4, limit: int 
                     (sid, _domain, _cands), found = future.result()
                 except Exception:  # one host's failure must not stop the others
                     counts["error"] += 1
+                    continue
+                if found == "flagged":
+                    counts["dropped_flagged"] += 1
                     continue
                 if found is None:
                     _retry_locked(db.store_icon, sid, None, None, None, "none")

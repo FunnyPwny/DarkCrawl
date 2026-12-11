@@ -109,6 +109,10 @@ class TestUrls(unittest.TestCase):
         b = canonical_path(urlparse(f"http://{HOST_A}/a/?a=1&b=2&fbclid=abc"))
         self.assertEqual(a, b)
         self.assertEqual(canonical_path(urlparse(f"http://{HOST_A}//x//y/")), "/x/y")
+        # RFC 3986 dot segments collapse before the page identity is stored.
+        self.assertEqual(canonical_path(urlparse(f"http://{HOST_A}/a/../b")), "/b")
+        self.assertEqual(canonical_path(urlparse(f"http://{HOST_A}/a/./b")), "/a/b")
+        self.assertEqual(canonical_path(urlparse(f"http://{HOST_A}/../x")), "/x")
 
     def test_canonical_path_keeps_reserved_escapes(self):
         def cp(p):
@@ -126,10 +130,20 @@ class TestUrls(unittest.TestCase):
             return canonical_path(urlparse(f"http://{HOST_A}{p}"))
 
         self.assertEqual(cp("/a;b"), "/a;b")  # params folded back, not lost
-        for path in ("/a;b", "/a%3Bb", "/x%0Ay", "/x%09y", "/x%0Dy",
+        for path in ("/a;b", "/a;/", "/a%3Bb", "/x%0Ay", "/x%09y", "/x%0Dy",
                      "/caf%C3%A9%20x", "/a%2525"):
             once = cp(path)
             self.assertEqual(cp(once), once, path)
+
+    def test_canonical_path_is_idempotent_on_random_tokens(self):
+        import random
+        rng = random.Random(1)
+        tokens = ("a", "x", ".", "..", ";", "%2e", "%2f", "%3b", " ", "%0a", "%25",
+                  "%", "%2", "%42", "é")
+        for _ in range(500):
+            path = "/" + "/".join(rng.choice(tokens) for _ in range(rng.randint(1, 5)))
+            once = canonical_path(urlparse(f"http://{HOST_A}{path}"))
+            self.assertEqual(canonical_path(urlparse(f"http://{HOST_A}{once}")), once, path)
 
     def test_path_pattern(self):
         self.assertEqual(path_pattern("/page/12345?x=1"), "/page/{id}")
@@ -241,9 +255,13 @@ class TestParsing(unittest.TestCase):
         self.assertEqual(links[f"http://{HOST_C}/from_frame"], "frame")
 
     def test_extract_lang(self):
+        # Collection keeps the raw declaration; host_langs normalises on read.
         self.assertEqual(parsing.extract_lang('<html lang="en-US"><body>x</body></html>'),
-                         "en")  # normalised to the primary language
+                         "en-US")
         self.assertEqual(parsing.extract_lang("<HTML LANG='fr'>x</HTML>"), "fr")
+        self.assertEqual(parsing.extract_lang('<html lang="zh-Hant-TW">'), "zh-Hant-TW")
+        self.assertEqual(len(parsing.extract_lang(f'<html lang="{"x" * 200}">')),
+                         parsing.MAX_LANG_CHARS)
         self.assertIsNone(parsing.extract_lang("<html><body>x</body></html>"))
         self.assertIsNone(parsing.extract_lang(""))
 
@@ -330,6 +348,9 @@ class TestFetch(unittest.TestCase):
         self.assertIsNone(result.error)
         self.assertEqual(result.final_url, final)
         self.assertIn("<title>ok</title>", result.html)
+
+    def test_quoted_charset_is_honoured(self):
+        self.assertEqual(fetch._decode(b"caf\xe9", 'text/html; charset="ISO-8859-1"'), "café")
 
     def test_redirect_then_failure_reports_the_last_url(self):
         first, second = f"http://{HOST_A}/a", f"http://{HOST_A}/b"

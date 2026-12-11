@@ -9,7 +9,6 @@ connection, refreshes it periodically, and requests only slice it in memory.
 """
 import heapq
 import logging
-import sqlite3
 import threading
 import time
 from array import array
@@ -316,21 +315,22 @@ def db_version(db) -> tuple:
     # The triage tables are replaced wholesale (DELETE + INSERT), so COUNT/MAX(rowid)
     # alone can be identical before and after a run (host_categories' rowid is the
     # site id). Aggregate the content too, or the explorer keeps stale triage data.
-    categories = c.execute(
+    def aggregate(sql: str):
+        rows = db._optional(sql)  # older read-only DB: table missing -> no rows
+        return rows[0] if rows else None
+    categories = aggregate(
         "SELECT COUNT(*), MAX(rowid), COALESCE(MAX(updated_at), 0), "
-        "COALESCE(SUM(length(category)), 0) FROM host_categories").fetchone()
-    flags = c.execute(
+        "COALESCE(SUM(length(category)), 0) FROM host_categories")
+    flags = aggregate(
         "SELECT COUNT(*), MAX(rowid), COALESCE(MAX(updated_at), 0), "
-        "COALESCE(SUM(length(flag)), 0) FROM host_flags").fetchone()
-    clusters = c.execute(
+        "COALESCE(SUM(length(flag)), 0) FROM host_flags")
+    clusters = aggregate(
         "SELECT COUNT(*), MAX(rowid), COALESCE(SUM(cluster_id), 0), "
-        "COALESCE(SUM(length(kind)), 0) FROM host_clusters").fetchone()
+        "COALESCE(SUM(length(kind)), 0) FROM host_clusters")
     captchas = c.execute("SELECT COUNT(*), MAX(id) FROM captchas").fetchone()
     frontier = c.execute("SELECT COALESCE(MAX(fetched_at), 0) FROM frontier").fetchone()
-    try:
-        counter = c.execute("SELECT version FROM change_counter").fetchone()
-    except sqlite3.OperationalError:  # read-only DB predating the counter table
-        counter = None
+    # Read-only DB predating the counter table: no rows, other errors still raise.
+    counter = (db._optional("SELECT version FROM change_counter") or [None])[0]
     return (wiki, pages, links, captchas, frontier, counter, categories, flags, clusters)
 
 

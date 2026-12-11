@@ -177,6 +177,10 @@ def parse_args(argv: list | None = None):
                         help="Requeue the homepage of crawled hosts that have no excerpt yet "
                              "(crawled before excerpts / identifiers / redirect links existed), "
                              "most linked first; N limits how many (default: all).")
+    parser.add_argument("--refresh-langs", type=int, nargs="?", const=0, default=None, metavar="N",
+                        help="Requeue the homepage of hosts with a stored language so the raw "
+                             "<html lang> declaration is collected again (older rows hold "
+                             "normalised values); N limits how many (default: all).")
     parser.add_argument("--search-seeds", metavar="WHAT", default=None,
                         help="Seed the frontier from onion search engines: 'letters' (query "
                              "a-z) or a comma-separated list of terms. Result pages are fetched "
@@ -330,8 +334,13 @@ def _apply_retries(db: Database, args) -> None:
         n = db.refresh_roots(args.refresh_roots)
         db.commit()
         logging.info("Requeued %d homepage(s) for a refresh.", n)
+    if args.refresh_langs is not None:
+        n = db.refresh_langs(args.refresh_langs)
+        db.commit()
+        logging.info("Requeued %d homepage(s) to refresh their language.", n)
     if args.retry_network_failures:
-        requeued = db.retry_network_failures(config.NETWORK_ERRORS)
+        requeued = db.retry_network_failures(
+            config.NETWORK_ERRORS | config.TRANSIENT_REASONS)
         db.commit()
         logging.info("Requeued %d page(s) that failed at network level.", requeued)
     if args.retry_captcha:
@@ -460,7 +469,8 @@ def _run_crawl(args, db: Database, analyst_path: Path, driver) -> tuple[int | No
         config.ICON_INLINE_SECONDS = 0
     from . import browser
     browser.SANDBOX["mode"] = args.browser_sandbox
-    if args.browser_sandbox == "on" and browser.bwrap_path() is None:
+    if (args.browser_sandbox == "on" and not args.light_only
+            and browser.bwrap_path() is None):
         logging.error("--browser-sandbox on, but bubblewrap (bwrap) is not installed.")
         return 1, driver
     logging.info("Runtime: browser tier %s · sandbox %s · CAPTCHA detection %s · "
@@ -568,17 +578,21 @@ def _compact(args) -> int:
 def _fetch_icons(args, db: Database) -> int | None:
     from .icons import refresh_icons
     # A crawl holds the write lock in batches: wait for it, rather than fail.
+    previous_timeout = db.conn.execute("PRAGMA busy_timeout").fetchone()[0]
     db.conn.execute("PRAGMA busy_timeout=60000")
-    session, tor_port = _ensure_tor_ready(args, db, allow_browser=False)
-    if session is None:
-        logging.error("Tor is not reachable, icons not fetched.")
-        return 1
     try:
-        counts = refresh_icons(db, tor_port=tor_port, workers=args.icons_workers,
-                               limit=args.icons_limit)
-    except RuntimeError as e:
-        logging.error(str(e))
-        return 2
+        session, tor_port = _ensure_tor_ready(args, db, allow_browser=False)
+        if session is None:
+            logging.error("Tor is not reachable, icons not fetched.")
+            return 1
+        try:
+            counts = refresh_icons(db, tor_port=tor_port, workers=args.icons_workers,
+                                   limit=args.icons_limit)
+        except RuntimeError as e:
+            logging.error(str(e))
+            return 2
+    finally:
+        db.conn.execute(f"PRAGMA busy_timeout={int(previous_timeout)}")
     emit("INFO", f"Icons: {counts.get('ok', 0)} downloaded, {counts.get('none', 0)} without "
          f"a usable image, {counts.get('dropped_flagged', 0)} flagged host(s) dropped.", "ok")
     if counts.get("stopped"):
@@ -594,7 +608,7 @@ def _enrich_wallets(args, db: Database) -> int | None:
     try:
         result = enrich_wallets(db, host or "127.0.0.1", int(port),
                                 allow_remote=args.allow_remote_electrum)
-    except (ValueError, OSError) as e:
+    except (ValueError, OSError, RuntimeError) as e:
         logging.error("Wallet enrichment failed: %s", e)
         return 2
     emit("INFO", f"Wallet enrichment: {result['updated']} of {result['candidates']} "
@@ -704,6 +718,9 @@ def _run_tor_check(args) -> int:
         print("Stopped.", file=sys.stderr)
         return 130
     print(format_doctor_report(report))
+    if stop_event.is_set():
+        print("Stopped.", file=sys.stderr)
+        return 130
     return 0 if report.ok else 1
 
 
@@ -724,18 +741,22 @@ def main(argv: list | None = None) -> int:
 
     if args.compact:
         return _compact(args)
+    # --stats and exports are read-only requests: never silently start a
+    # crawl just because the database still has pending URLs, and never create
+    # an empty database at a typo'd path.
+    read_only = (any(getattr(args, flag) for flag in EXPORT_FLAGS) or args.stats or args.icons
+                 or args.categorize or args.alerts or bool(args.watch)
+                 or bool(args.report) or bool(args.enrich_wallets))
+    if read_only and not Path(args.path).exists():
+        logging.error("Database not found: %s", args.path)
+        return 2
     db = Database(args.path)
     driver = None
     try:
         _apply_retries(db, args)
-        # --stats and exports are read-only requests: never silently start a
-        # crawl just because the database still has pending URLs.
         analyst_path = (Path(args.analyst_db) if args.analyst_db
                         else analyst_db.default_path(args.path))
         _add_watches(args, analyst_path)
-        read_only = (any(getattr(args, flag) for flag in EXPORT_FLAGS) or args.stats or args.icons
-                     or args.categorize or args.alerts or bool(args.watch)
-                     or bool(args.report) or bool(args.enrich_wallets))
         if args.search_seeds:
             engines_file = args.search_engines or default_engines_file(args.path)
             try:

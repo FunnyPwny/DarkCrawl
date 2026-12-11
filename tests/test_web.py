@@ -360,6 +360,25 @@ class TestWebData(unittest.TestCase):
         self.assertIn("192.168.1.5:4321", wildcard)  # wildcard bind stays usable
         self.assertNotIn("evil.example:4321", wildcard)  # no arbitrary names
 
+    def test_memo_reuses_a_cached_none(self):
+        memo = store._Memo()
+        memo._values["k"] = (time.monotonic() - 999, None)  # expired, but a valid answer
+        memo._refreshing["k"] = threading.Event()  # an in-flight rebuild, no thread needed
+        self.assertIsNone(memo.get_stale("k", 30, lambda: "new"))
+
+    def test_host_detail_clone_data_comes_from_one_snapshot(self):
+        db = Database(self.path)
+        try:
+            for host in (HOSTS[0], HOSTS[1]):
+                sid = db.site_id(host, NOW)
+                db.set_content(db.page_id(sid, "http", "/"), "same", 5000, "en")
+            db.commit()
+            detail = store.host_detail(db, HOSTS[0], fresh=True)
+            self.assertEqual(detail["clone"]["copies"], 2)
+            self.assertEqual([s["domain"] for s in detail["clone_siblings"]], [HOSTS[1]])
+        finally:
+            db.close()
+
     def test_fts_query_is_safe(self):
         self.assertEqual(fts_query("bitcoin mixer"), '"bitcoin" AND "mixer"*')
         self.assertEqual(fts_query('a"b'), '"a" AND "b"*')
@@ -548,9 +567,33 @@ class TestWebServer(unittest.TestCase):
     def test_response_cache_is_bounded_by_bytes(self):
         cache = web_server.ResponseCache()
         cache.MAX_BYTES = 10
-        cache.get(("a",), 60, lambda: b"12345678")
-        cache.get(("b",), 60, lambda: b"12345678")  # would exceed the cap: evicts
+        cache.get(("a",), 60, lambda: (200, b"12345678"))
+        cache.get(("b",), 60, lambda: (200, b"12345678"))  # would exceed the cap: evicts
         self.assertLessEqual(cache._bytes, cache.MAX_BYTES)
+        # Values are (status, body): the body is what is counted.
+        big = cache.get(("big",), 60, lambda: (200, b"x" * 11))
+        self.assertEqual(big, (200, b"x" * 11))
+        self.assertNotIn(("big",), cache._entries)  # too big to cache at all
+        self.assertLessEqual(cache._bytes, cache.MAX_BYTES)
+
+    def test_cache_clear_wins_over_an_in_flight_compute(self):
+        cache = web_server.ResponseCache()
+        started, release = threading.Event(), threading.Event()
+
+        def compute():
+            started.set()
+            release.wait(5)
+            return (200, b"stale")
+
+        result = []
+        thread = threading.Thread(target=lambda: result.append(cache.get(("k",), 60, compute)))
+        thread.start()
+        started.wait(5)
+        cache.clear()
+        release.set()
+        thread.join()
+        self.assertEqual(result[0], (200, b"stale"))
+        self.assertNotIn(("k",), cache._entries)  # not re-inserted after the clear
 
     def test_manual_tag_roundtrip(self):
         # POST /api/tag stores the analyst tag; /api/host then carries it, /api/tags lists it

@@ -25,9 +25,13 @@ def identifier_matches(kind: str, stored: str, watched: str) -> bool:
     """Compare an identifier the way its encoding requires.
 
     Base58 values (Bitcoin, Monero, Tron) are case-sensitive: differing case is
-    a different, usually invalid, address. Everything else is case-insensitive.
+    a different, usually invalid, address. Bech32 Bitcoin addresses are the
+    exception: they are case-insensitive and stored lowercased. Everything else
+    is case-insensitive.
     """
     if kind in CASE_SENSITIVE_IDENTIFIERS:
+        if kind == "btc" and stored.lower().startswith("bc1") and watched.lower().startswith("bc1"):
+            return stored.lower() == watched.lower()
         return stored == watched
     return stored.lower() == watched.lower()
 

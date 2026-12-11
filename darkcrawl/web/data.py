@@ -9,6 +9,7 @@ reader see live committed data while a crawl runs.
 Each request opens its own connection (cheap; WAL readers never block each
 other), so one slow query cannot stall the rest of the site.
 """
+import bisect
 import json
 import logging
 import random
@@ -71,7 +72,7 @@ class _Memo:
             event.wait(60)  # join the one in-flight computation
             with self._lock:
                 hit = self._values.get(key)
-            if hit:
+            if hit and time.monotonic() - hit[0] < ttl:
                 return hit[1]
         try:
             value = compute()
@@ -103,8 +104,8 @@ class _Memo:
                 threading.Thread(target=self._recompute, args=(key, compute, ev),
                                  daemon=True, name=f"memo-{key}").start()
             stale = hit[1] if hit else None
-        if stale is not None:
-            return stale  # expired but present: never block the request
+        if hit is not None:
+            return stale  # expired but present (even a cached None): never block the request
         deadline = time.monotonic() + 180  # cold key: join the one running rebuild
         while not ev.wait(30) and time.monotonic() < deadline:
             pass
@@ -169,6 +170,23 @@ def _categories(db):
     return _memo.get(_key(db, "host_categories"), 30, db.host_category_map)
 
 
+def _clone_index(db) -> dict:
+    """domain -> (group id, content hash, bytes, copies, members), one snapshot.
+
+    The member list travels with the entry: reading _clusters() again could see a
+    newer memo value (different TTLs) and give an out-of-range group id or the
+    wrong siblings.
+    """
+    def build(d):
+        index: dict = {}
+        for gid, (chash, nbytes, members) in enumerate(_clusters(d)):
+            entry = (gid, chash, nbytes, len(members), members)
+            for domain, _title in members:
+                index.setdefault(domain, entry)
+        return index
+    return _memo.get(_key(db, "clone_index"), 30, lambda: build(db))
+
+
 def _clone_map(db):
     clone_of: dict = {}
     for gid, (_hash, _bytes, members) in enumerate(_clusters(db)):
@@ -226,7 +244,8 @@ def _host_summary(db):
         out.append({
             "domain": domain, "title": title or "", "first_seen": first,
             "last_seen": last, "failures": failures or 0, "pages": pages.get(sid, 0),
-            "done": done or 0, "failed": st.get(2, 0), "captcha": st.get(5, 0),
+            "done": done or 0, "failed": st.get(STATE_CODES[State.FAILED], 0),
+            "captcha": st.get(STATE_CODES[State.CAPTCHA], 0),
             "lang": langs.get(domain, ""), "clone_group": cg, "clone_size": cs,
             "category": categories.get(domain, ("unknown",))[0],
         })
@@ -335,13 +354,11 @@ def _host_detail(db, domain):
     sid, domain, title, first, last, failures, retry_at = wiki
     langs = _langs(db)
     siblings = []
-    for gid, (chash, nbytes, members) in enumerate(_clusters(db)):
-        if any(d == domain for d, _ in members):
-            siblings = [{"domain": d, "title": t or ""} for d, t in members
-                        if d != domain]
-            clone_info = {"group": gid, "hash": chash, "bytes": nbytes,
-                          "copies": len(members)}
-            break
+    entry = _clone_index(db).get(domain)
+    if entry is not None:
+        gid, chash, nbytes, copies, members = entry
+        siblings = [{"domain": d, "title": t or ""} for d, t in members if d != domain]
+        clone_info = {"group": gid, "hash": chash, "bytes": nbytes, "copies": copies}
     else:
         clone_info = None
 
@@ -468,8 +485,9 @@ def _triage_detail(db, sid):
             "SELECT w.domain, w.title FROM host_clusters c JOIN wiki w ON w.id = c.site_id "
             "WHERE c.kind = ? AND c.cluster_id = ? AND c.site_id != ? LIMIT 100",
             (kind, cid, sid))
-        size = db._optional("SELECT COUNT(*) FROM host_clusters WHERE kind = ? AND cluster_id = ?",
-                            (kind, cid))[0][0]
+        size = (db._optional(
+            "SELECT COUNT(*) FROM host_clusters WHERE kind = ? AND cluster_id = ?",
+            (kind, cid)) or [[0]])[0][0]
         return {"id": cid, "size": size,
                 "members": [{"domain": d, "title": t or ""} for d, t in members]}
 
@@ -540,12 +558,9 @@ def operators_payload(db):
 
 def categories_payload(db):
     """Category counts (with labels/colours) and how they were decided."""
-    try:
-        rows = db.conn.execute(
-            "SELECT category, method, COUNT(*), MAX(updated_at) FROM host_categories "
-            "GROUP BY category, method").fetchall()
-    except sqlite3.OperationalError:
-        rows = []
+    rows = db._optional(
+        "SELECT category, method, COUNT(*), MAX(updated_at) FROM host_categories "
+        "GROUP BY category, method")  # a missing table is an empty view, a lock is not
     by_cat: dict = {}
     updated = None
     for cat, method, n, at in rows:
@@ -814,7 +829,7 @@ def health_stats(db):
                SUM(CASE WHEN error IS NULL THEN 1 ELSE 0 END) ok, COUNT(*) total
         FROM fetch_attempts GROUP BY b ORDER BY b
         """, (bucket, bucket)).fetchall()
-    state_names = {0: "pending", 1: "done", 2: "failed", 3: "skipped", 4: "running", 5: "captcha"}
+    state_names = {code: name for name, code in STATE_CODES.items()}
     states = {state_names.get(s, str(s)): n for s, n in db.conn.execute(
         "SELECT state, COUNT(*) FROM frontier GROUP BY state")}
     return {
@@ -1023,7 +1038,7 @@ def identifier_detail(db, kind: str, value: str) -> dict | None:
         "LEFT JOIN host_categories hc ON hc.site_id = i.site_id "
         "LEFT JOIN host_clusters op ON op.site_id = i.site_id AND op.kind = 'operator' "
         "LEFT JOIN host_clusters mf ON mf.site_id = i.site_id AND mf.kind = 'mirror' "
-        "WHERE i.kind = ? AND i.value = ? ORDER BY i.last_seen DESC", (kind, value))
+        "WHERE i.kind = ? AND i.value = ? ORDER BY i.last_seen DESC LIMIT 1000", (kind, value))
     if not hosts:
         return None
     rows = [{"domain": d, "title": t or "", "pages": p, "first_seen": f, "last_seen": last,
@@ -1081,14 +1096,38 @@ def successions(hosts: list[dict], gap: float = SUCCESSION_GAP) -> list[dict]:
             site["first_seen"], site["domain"] = h["first_seen"], h["domain"]
         site["last_seen"] = max(site["last_seen"], h["last_seen"])
     ordered = sorted(sites.values(), key=lambda s: s["first_seen"])
+    # Predecessor-by-last_seen query: a Fenwick tree over compressed last_seen
+    # values keeps the O(n log n) sweep (the old per-site rescan was O(n²)).
+    values = sorted({s["last_seen"] for s in ordered})
+    index = {value: i + 1 for i, value in enumerate(values)}
+    tree: list = [None] * (len(values) + 1)
+
+    def best_at_or_before(limit: int):
+        best = None
+        while limit > 0:
+            candidate = tree[limit]
+            if candidate is not None and (best is None
+                                          or candidate["last_seen"] > best["last_seen"]):
+                best = candidate
+            limit -= limit & -limit
+        return best
+
+    def remember(position: int, site: dict):
+        while position < len(tree):
+            current = tree[position]
+            if current is None or site["last_seen"] > current["last_seen"]:
+                tree[position] = site
+            position += position & -position
+
     out = []
-    for i, new in enumerate(ordered):
-        older = [s for s in ordered[:i] if new["first_seen"] - s["last_seen"] >= gap]
-        if older:
-            old = max(older, key=lambda s: s["last_seen"])  # the one it most plausibly replaced
+    for new in ordered:
+        slot = bisect.bisect_right(values, new["first_seen"] - gap)
+        old = best_at_or_before(slot) if slot else None
+        if old is not None:  # the one it most plausibly replaced
             out.append({"old": old["domain"], "new": new["domain"],
                         "old_last_seen": old["last_seen"], "new_first_seen": new["first_seen"],
                         "gap_days": round((new["first_seen"] - old["last_seen"]) / 86400, 1)})
+        remember(index[new["last_seen"]], new)
     return out
 
 
@@ -1131,17 +1170,14 @@ def tor_stats(db):
         live["instances"] = ([i for i in instances if isinstance(i, dict)]
                              if isinstance(instances, list) else [])
     cutoff = time.time() - 86400
-    try:
-        rows = db.conn.execute(
-            "SELECT tor_instance, tor_transport, COUNT(*), "
-            "SUM(CASE WHEN error IS NULL THEN 1 ELSE 0 END), "
-            "ROUND(AVG(duration), 1), "
-            "SUM(CASE WHEN duration >= 30 THEN 1 ELSE 0 END) "
-            "FROM fetch_attempts WHERE at > ? AND tor_instance IS NOT NULL "
-            "GROUP BY tor_instance, tor_transport ORDER BY COUNT(*) DESC",
-            (cutoff,)).fetchall()
-    except sqlite3.OperationalError:  # pre-migration database
-        rows = []
+    rows = db._optional(
+        "SELECT tor_instance, tor_transport, COUNT(*), "
+        "SUM(CASE WHEN error IS NULL THEN 1 ELSE 0 END), "
+        "ROUND(AVG(duration), 1), "
+        "SUM(CASE WHEN duration >= 30 THEN 1 ELSE 0 END) "
+        "FROM fetch_attempts WHERE at > ? AND tor_instance IS NOT NULL "
+        "GROUP BY tor_instance, tor_transport ORDER BY COUNT(*) DESC",
+        (cutoff,))  # pre-migration database: no such column -> no rows
     return {
         "available": bool(live or rows),
         "live": live,

@@ -17,6 +17,7 @@ file next to the database, so a stopped run resumes mid-alphabet.
 """
 import json
 import logging
+import os
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -24,15 +25,14 @@ from urllib.parse import quote_plus, urlparse
 
 from . import config
 from .captcha import detect_captcha
-from .db_schema import SCHEME_CODES
 from .fetch import fetch_light
 from .parsing import parse_page_links
-from .urls import canonical_path, is_v3_onion
+from .urls import canonical_path, is_crawlable_url, is_v3_onion
 
 ALPHABET = "abcdefghijklmnopqrstuvwxyz"
 
 # Packaged default engine list; search_engines.toml next to the database overrides it.
-DEFAULT_ENGINES_FILE = Path(__file__).resolve().parents[1] / "search_engines.example.toml"
+DEFAULT_ENGINES_FILE = Path(__file__).resolve().parent / "search_engines.example.toml"
 
 # Hosts whose homepage excerpt is never stored (populated by load_engines()).
 _NO_EXCERPT: set[str] = set()
@@ -50,7 +50,7 @@ class Engine:
     home: str
     query: str
     page_url: str | None = None
-    page_stride: int = 1        # {page} -> (page-1)*page_stride (offset-based pagination)
+    page_stride: int = 1        # {page} -> page when 1, else (page-1)*stride (offset paging)
     min_query_len: int = 1      # shorter queries are skipped for this engine
 
     @property
@@ -61,7 +61,8 @@ class Engine:
         return self.query.replace("{q}", quote_plus(q))
 
     def result_page_url(self, q: str, page: int) -> str:
-        tpl = self.page_url or self.query + "&page={page}"
+        tpl = self.page_url or (self.query + ("&" if "?" in self.query else "?")
+                                + "page={page}")
         p = (page - 1) * self.page_stride if self.page_stride != 1 else page
         return tpl.replace("{q}", quote_plus(q)).replace("{page}", str(p))
 
@@ -80,6 +81,8 @@ def _check_engine_url(url: str, domain: str, what: str, needs_q: bool = True) ->
         raise ValueError(f"engine {what} must stay on its own onion host {domain}, got {url!r}")
     if needs_q and "{q}" not in url:
         raise ValueError(f"engine {what} template must contain {{q}}: {url!r}")
+    if not is_crawlable_url(url):
+        raise ValueError(f"engine {what} must use http(s) on the onion's default port: {url!r}")
 
 
 def load_engines(path) -> list[Engine]:
@@ -133,8 +136,8 @@ def load_state(path: Path) -> dict:
 
 
 def save_state(path: Path, state: dict) -> None:
-    state["log"] = state.get("log", [])[-1000:]  # keep the audit log bounded
-    tmp = Path(str(path) + ".tmp")
+    del state["log"][:-1000]  # truncate in place: run_seeder appends to the same list
+    tmp = Path(str(path) + f".{os.getpid()}.tmp")
     tmp.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
     tmp.replace(path)
 
@@ -146,7 +149,7 @@ def _ensure_engine_home(db, eng: Engine, now: float) -> int:
     sid = db.site_id(eng.domain, now)
     parsed = urlparse(eng.home)
     pid = db.page_id(sid, parsed.scheme, canonical_path(parsed))
-    if not db.conn.execute("SELECT 1 FROM frontier WHERE page_id = ?", (pid,)).fetchone():
+    if not db.frontier_exists(pid):
         db.add_frontier_many([(pid, 0, None)])
         db.commit()
     return pid
@@ -154,11 +157,7 @@ def _ensure_engine_home(db, eng: Engine, now: float) -> int:
 
 def _known_page_id(db, host: str, scheme: str, path: str) -> int | None:
     """Read-only existence check (page_id() would create the row)."""
-    row = db.conn.execute(
-        "SELECT p.id FROM pages p JOIN wiki w ON w.id = p.site_id "
-        "WHERE w.domain = ? AND p.scheme = ? AND p.path = ?",
-        (host, SCHEME_CODES[scheme], path)).fetchone()
-    return row[0] if row else None
+    return db.page_id_existing(host, scheme, path)
 
 
 def run_seeder(db, session, engines: list[Engine], *, terms: list | None = None,
@@ -177,6 +176,8 @@ def run_seeder(db, session, engines: list[Engine], *, terms: list | None = None,
     if not engines:
         return {}
     max_pages = max_pages or config.SEED_MAX_PAGES
+    if not full:
+        max_pages = 1  # a plain pass reads page 1 only (--search-seeds-full paginates)
     max_new = max_new or config.SEED_MAX_NEW
     stop = stop or time.sleep
     state = load_state(state_path) if state_path else {}
@@ -194,7 +195,7 @@ def run_seeder(db, session, engines: list[Engine], *, terms: list | None = None,
     cooldowns = state.setdefault("cooldown", {})  # engine domain -> unix time until which it rests
     now = time.time()
     summary = {}
-    n_queries = max((len([c for c in ALPHABET if len(c) >= e.min_query_len]) if not terms else len(terms))
+    n_queries = max((len([c for c in ALPHABET if len(c) >= e.min_query_len]) if terms is None else len(terms))
                     for e in engines)
     logging.info("seed: %d engine(s) x %d quer%s, up to %d page(s) each at %.0fs/query "
                  "— about %.0f min before/while crawling (Ctrl+C is safe, it resumes)",
@@ -202,13 +203,15 @@ def run_seeder(db, session, engines: list[Engine], *, terms: list | None = None,
                  len(engines) * n_queries * max_pages * delay / 60)
 
     for eng in engines:
+        if stop(0):
+            break  # do not even touch the DB for engines after a stop
         until = cooldowns.get(eng.domain, 0.0)
         if now < until:
             logging.info("seed: %s is cooling down (%.0f s left) — skipped this pass",
                          eng.name, until - now)
             continue
         home_pid = _ensure_engine_home(db, eng, now)
-        if terms:
+        if terms is not None:
             queries = terms
             start_qi, start_page = 0, 1
         else:
@@ -221,9 +224,10 @@ def run_seeder(db, session, engines: list[Engine], *, terms: list | None = None,
             page = start_page if qi == start_qi else 1
             start_page = 1
             stopped = False
+            advance = True  # only a completed (or exhausted/capped) query moves the cursor
             if stop(delay):
                 # Keep the exact query/page so the next run resumes here.
-                if not terms:
+                if terms is None:
                     pos[eng.domain] = [qi, page]
                 if state_path:
                     save_state(state_path, state)
@@ -259,18 +263,25 @@ def run_seeder(db, session, engines: list[Engine], *, terms: list | None = None,
                     logging.info("seed: %s says try later (HTTP %s%s) — cooling down %d s",
                                  eng.name, status, " Retry-After=" + str(ra) if ra else "",
                                  retry_after)
+                    advance = False  # resume this query at this page
                     break
                 if error or blocked or not html:
                     stats["errors"] += 1
                     logging.info("seed: %s page %d of %r unavailable (%s) — skipping query",
                                  eng.name, page, q, error or "empty")
+                    # A missing page means the query is exhausted; anything else
+                    # (timeout, block, 5xx) is retried at this page later.
+                    advance = error in ("HTTP 404", "HTTP 410")
                     break  # engine down: do not hammer it
                 try:
                     links, _, _ = parse_page_links(html, url)
                 except Exception as e:
                     logging.warning("seed: could not parse %s: %s", url, e)
+                    advance = False
                     break
-                batch = []
+                remaining = max(0, max_new - stats["new"])
+                batch: list = []
+                new_count = 0
                 for link in links:
                     parsed = urlparse(link)
                     host = (parsed.hostname or "").lower()
@@ -281,15 +292,17 @@ def run_seeder(db, session, engines: list[Engine], *, terms: list | None = None,
                         continue
                     if _known_page_id(db, host, parsed.scheme, path):
                         continue
+                    new_count += 1
+                    if len(batch) >= remaining:
+                        # Cap before creating rows: a sliced-off page would exist
+                        # in wiki/pages with no frontier entry and be skipped forever.
+                        continue
                     sid = db.site_id(host, time.time())
                     batch.append((db.page_id(sid, parsed.scheme, path), 0, home_pid))
-                new_count = len(batch)
                 if batch:
-                    batch = batch[:max(0, max_new - stats["new"])]  # hard cap per query
-                    if batch:
-                        db.add_frontier_many(batch)
-                        db.commit()
-                        stats["new"] += len(batch)
+                    db.add_frontier_many(batch)
+                    db.commit()
+                    stats["new"] += len(batch)
                 if not new_count and full:
                     break  # a page with zero new onions: this query is exhausted
                 if stats["new"] >= max_new:
@@ -297,7 +310,7 @@ def run_seeder(db, session, engines: list[Engine], *, terms: list | None = None,
                 page += 1
                 logging.debug("seed: %s %r page %d ok", eng.name, q, page)
                 if stop(delay):
-                    if not terms:
+                    if terms is None:
                         pos[eng.domain] = [qi, page]  # next run starts at this page
                     if state_path:
                         save_state(state_path, state)
@@ -307,12 +320,14 @@ def run_seeder(db, session, engines: list[Engine], *, terms: list | None = None,
                          eng.name, q, stats["new"], stats["errors"])
             if stopped:
                 break  # state already saved at the exact page
-            if not terms:
-                pos[eng.domain] = [qi + 1, 1]
+            if terms is None:
+                pos[eng.domain] = [qi + 1, 1] if advance else [qi, page]
             if state_path:
                 save_state(state_path, state)
-            if eng.domain in cooldowns:
-                break  # cooling down: stop this engine's pass
+            if not advance:
+                break  # retry this query/page next pass instead of moving on
+            if time.time() < cooldowns.get(eng.domain, 0):
+                break  # still cooling down: stop this engine's pass
             if stats["errors"] >= 3:
                 cooldowns[eng.domain] = time.time() + 600  # flaky engine: rest 10 min
                 logging.info("seed: %s failed %d times — cooling down 600 s", eng.name, stats["errors"])

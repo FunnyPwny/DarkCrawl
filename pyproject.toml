@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "darkcrawl-v3"
-version = "3.3.1"
+version = "3.3.2"
 description = "Crawl v3 .onion sites over Tor into SQLite, with graph exports"
 requires-python = ">=3.10"
 dependencies = [
@@ -20,10 +20,11 @@ dependencies = [
 darkcrawl = "darkcrawl.cli:main"
 darkcrawl-web = "darkcrawl.web.server:main"
 
-[tool.setuptools]
-packages = ["darkcrawl", "darkcrawl.web"]
+[tool.setuptools.packages.find]
+include = ["darkcrawl*"]
 
 [tool.setuptools.package-data]
+"darkcrawl" = ["search_engines.example.toml"]
 "darkcrawl.web" = ["static/*", "README.md"]
 
 [tool.ruff]

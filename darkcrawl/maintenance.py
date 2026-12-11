@@ -68,7 +68,7 @@ def compact(path: str, apply: bool = False) -> dict:
     if not db_path.exists():
         raise FileNotFoundError(path)
     report: dict = {"file_before": _size(db_path)}
-    conn = sqlite3.connect(f"file:{db_path.resolve()}?mode=ro", uri=True)
+    conn = sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True)
     try:
         report["plan"] = plan(conn)
     finally:

@@ -101,7 +101,7 @@ def build(db_path, out_path) -> dict:
     src = sqlite3.connect(Path(db_path).resolve().as_uri() + "?mode=ro", uri=True,
                           isolation_level=None)
     src.execute("PRAGMA busy_timeout=5000")
-    tmp = Path(str(out_path) + ".tmp")
+    tmp = Path(str(out_path) + f".{os.getpid()}.tmp")
     tmp.unlink(missing_ok=True)
     out = sqlite3.connect(tmp)
     try:
@@ -259,14 +259,14 @@ class SearchIndex:
         while True:
             # GraphCache does the same: skip the expensive rebuild when nothing changed.
             version = self._db_version()
-            if version is None or version != self._last_version:
+            if version is None or version != self._last_version or not self.ready:
                 self.building = True
                 try:
                     result = build(self.db_path, self.index_path)
                     self.error = None
-                    # Read the version *after* the build: a write during it must
-                    # make the next pass rebuild, not be assumed included.
-                    self._last_version = self._db_version()
+                    # Keep the version that *triggered* the build: a write during
+                    # it may not be included, and must cause the next pass.
+                    self._last_version = version
                     logging.info("Search index built: %d hosts in %.1fs",
                                  result["hosts"], result["seconds"])
                 except Exception as e:  # keep serving the previous index

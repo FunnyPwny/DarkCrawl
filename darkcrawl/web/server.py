@@ -84,7 +84,20 @@ class ResponseCache:
         self._lock = threading.Lock()
         self._entries: dict = {}
         self._bytes = 0
+        self._generation = 0
         self._locks = [threading.Lock() for _ in range(self.LOCKS)]
+
+    def clear(self):
+        """Drop every cached answer (an analyst write may change any GET payload)."""
+        with self._lock:
+            self._entries.clear()
+            self._bytes = 0
+            self._generation += 1
+
+    @staticmethod
+    def _size(value) -> int:
+        # Values are (status, body) pairs: size the body, not the tuple.
+        return len(value[1]) if isinstance(value, tuple) and len(value) == 2 else len(value)
 
     def get(self, key, ttl, compute):
         with self._lock:
@@ -97,17 +110,22 @@ class ResponseCache:
                 hit = self._entries.get(key)
                 if hit and time.monotonic() - hit[0] < ttl:
                     return hit[1]
+                generation = self._generation
             value = compute()
+            size = self._size(value)
+            if size > self.MAX_BYTES:
+                return value  # too big to cache: never thrash the whole cache for it
             with self._lock:
-                old = self._entries.get(key)
-                if old is not None:
-                    self._bytes -= len(old[1])
-                if (len(self._entries) >= self.MAX_ENTRIES
-                        or self._bytes + len(value) > self.MAX_BYTES):
-                    self._entries.clear()
-                    self._bytes = 0
-                self._entries[key] = (time.monotonic(), value)
-                self._bytes += len(value)
+                if generation == self._generation:  # a clear() during compute wins
+                    old = self._entries.get(key)
+                    if old is not None:
+                        self._bytes -= self._size(old[1])
+                    if (len(self._entries) >= self.MAX_ENTRIES
+                            or self._bytes + size > self.MAX_BYTES):
+                        self._entries.clear()
+                        self._bytes = 0
+                    self._entries[key] = (time.monotonic(), value)
+                    self._bytes += size
             return value
 
 
@@ -129,6 +147,7 @@ class ExplorerServer(ThreadingHTTPServer):
     graph: GraphCache
     search: SearchIndex
     allowed_hosts: set
+    writes_allowed: bool
 
 
 class ExplorerServerV6(ExplorerServer):
@@ -211,7 +230,10 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if not self.host_allowed():
             return self.send_body(b"Forbidden host", "text/plain; charset=utf-8", 403)
-        parsed = urlparse(self.path)
+        try:
+            parsed = urlparse(self.path)
+        except ValueError:
+            return self.send_json({"error": "bad request target"}, 400)
         qs = {k: v[0] for k, v in parse_qs(parsed.query).items()}
         try:
             if parsed.path.startswith("/api/"):
@@ -257,6 +279,9 @@ class Handler(BaseHTTPRequestHandler):
         raw = self.rfile.read(length)
         if not self.host_allowed():
             return self.send_body(b"Forbidden host", "text/plain; charset=utf-8", 403)
+        if not getattr(self.server, "writes_allowed", True):
+            return self.send_json({"error": "writes are disabled when the explorer is not "
+                                           "bound to loopback"}, 403)
         if self.headers.get("X-DarkCrawl") != "1" or "json" not in (self.headers.get("Content-Type") or ""):
             return self.send_json({"error": "missing X-DarkCrawl header / JSON body"}, 403)
         try:
@@ -270,7 +295,8 @@ class Handler(BaseHTTPRequestHandler):
                     category = str(body.get("category", ""))
                     if category != "skip" and category not in CATEGORIES:
                         return self.send_json({"error": "unknown category"}, 400)
-                    an.set_label(str(body["domain"]), category, body.get("predicted"))
+                    an.set_label(str(body["domain"]).strip().lower(), category,
+                                 body.get("predicted"))
                 elif path == "/api/tag":
                     # manual tag from a host page: stored in the analyst DB and
                     # re-applied over the keyword rules on every triage run
@@ -298,11 +324,19 @@ class Handler(BaseHTTPRequestHandler):
                     an.remove_watch(int(body["id"]))
                 elif path == "/api/alerts/ack":
                     ids = body.get("ids")
-                    an.acknowledge([int(i) for i in ids] if ids is not None else None)
+                    if ids is None:
+                        an.acknowledge(None)
+                    elif isinstance(ids, list) and all(isinstance(i, int) for i in ids):
+                        an.acknowledge(ids)
+                    else:
+                        return self.send_json(
+                            {"error": "ids must be a list of integers"}, 400)
                 else:
                     return self.send_json({"error": "not found"}, 404)
             finally:
                 an.close()
+                # A write (tag, watch, label) may change any cached GET payload.
+                self.server.responses.clear()
             self.send_json({"ok": True})
         except (KeyError, ValueError, TypeError) as e:
             self.send_json({"error": f"{type(e).__name__}: {e}"}, 400)
@@ -339,6 +373,8 @@ class Handler(BaseHTTPRequestHandler):
     # ------------------------------------------------------------- graph
 
     def handle_graph(self, path, qs):
+        if "domain" in qs:
+            qs["domain"] = qs["domain"].strip().lower()
         cache = self.server.graph
         if path == "/api/graph/status":
             return self.send_json(cache.status())
@@ -547,13 +583,18 @@ def main(argv=None):
         loopback = args.host in ("localhost",)
     if not loopback:
         print("WARNING: binding a non-loopback address exposes sensitive crawl data "
-              "to the network. Use 127.0.0.1 unless you really know what you are doing.",
-              file=sys.stderr)
+              "to the network and disables writes to the analyst database. "
+              "Use 127.0.0.1 unless you really know what you are doing.", file=sys.stderr)
 
     server_cls = ExplorerServerV6 if ":" in args.host else ExplorerServer
-    httpd = server_cls((args.host, args.port), Handler)
+    try:
+        httpd = server_cls((args.host, args.port), Handler)
+    except OSError as e:
+        print(f"Cannot listen on {args.host}:{args.port}: {e}", file=sys.stderr)
+        return 1
     bound_port = httpd.server_address[1]
     try:
+        httpd.writes_allowed = loopback
         httpd.db_path = db_path
         httpd.analyst_path = (Path(args.analyst_db) if args.analyst_db
                               else analyst_db.default_path(db_path))

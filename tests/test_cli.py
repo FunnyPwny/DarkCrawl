@@ -272,6 +272,13 @@ class TestCli(unittest.TestCase):
         self.assertIs(args.tor_pool, pool)
         self.assertEqual(args.tor_port, 1234)
 
+    def test_read_only_request_refuses_a_missing_database(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "missing.sqlite")
+            with mock.patch.object(cli, "setup_logging"):
+                self.assertEqual(cli.main(["-p", path, "--stats"]), 2)
+            self.assertFalse(os.path.exists(path))  # no empty DB at a typo'd path
+
     def test_retry_failed_window_requeues_only_window(self):
         with tempfile.TemporaryDirectory() as tmp:
             db_path = os.path.join(tmp, "db.sqlite")
