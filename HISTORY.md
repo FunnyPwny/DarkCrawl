@@ -35,7 +35,7 @@ to triage, exports and a local explorer.
 - **Data:** about 60,000 sites, 12 million pages and 60 million links, held in one
   SQLite database of about 10 GB. About 4.5 million pages are still pending (last
   measured on 4 December).
-- **Code:** a package of about 46 modules and 348 offline tests, with a security
+- **Code:** a package of about 46 modules and 360 offline tests, with a security
   analysis (`SECURITY_ANALYSIS.md`). `ruff` and `mypy` are clean.
 - **Tor:** the system daemon, or managed bridge instances started by the crawler
   (`tor_manager.py`) from `tor_bridges.toml`; `--tor-check` reports which
@@ -174,3 +174,26 @@ fetched and stored images of newly flagged hosts are dropped.
   neutralises spreadsheet formulas; unclosed or corrupt memo entries rebuild
   correctly; and `--strategy wiki` works in the shared selector.
 - **Docs and tests**: 348 offline tests; `ruff` and `mypy` clean.
+
+## 2026-12-11 (later) — benchmarking and direct Tor instances (v3.3.3)
+
+- **Benchmarking**: `tools/bench.py` runs the full matrix (workers, prefetch,
+  Tor instances/circuit caps, browser tier, inline icons, endurance) on fresh
+  databases, samples CPU/PSS and Tor traffic, and writes `results.csv` plus a
+  Markdown summary. Points that are unhealthy, forced or from another seed are
+  never selected; `--resume`, `--quick` and `--dry-run` help long sessions.
+- **Direct Tor instances**: `--tor-direct` starts several direct Tor processes
+  (no bridges) with their own DataDirectory/SOCKS/control ports, so instance
+  counts can be benchmarked on an unrestricted network;
+  `TOR_MAX_CIRCUITS_PENDING` tunes each instance's circuit cap. The prefetch
+  window stays `PREFETCH_PER_WORKER` for direct instances (it is only narrowed
+  for bridged ones).
+- **Identity and robustness**: canonical paths reach a fixed point (params,
+  control characters, malformed escapes, trailing `;`, dot segments); one
+  crawlable-URL rule governs links, browser redirects and icons; successions
+  run in O(n log n) with a capped host list; browser responses only count for
+  the final page URL; setup errors always shut down the executor and icon
+  thread; an oversized PGP packet or a missing wallet table no longer aborts a
+  crawl.
+- **Docs and tests**: 360 offline tests across 12 modules; `ruff` and
+  `mypy` (package + tools) clean.

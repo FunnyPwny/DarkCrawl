@@ -53,6 +53,9 @@ TOR_RECHECK_INTERVAL = 60
 TOR_INSTANCES = 2
 TOR_BOOTSTRAP_TIMEOUT = 120.0
 TOR_HEALTH_INTERVAL = 30.0
+# Managed torrc: with many workers Tor's default (32) saturates and healthy
+# hosts time out inside the local daemon.
+TOR_MAX_CIRCUITS_PENDING = 128
 # Bridged links are slower and more fragile than direct ones: keep fewer
 # fetches in flight per worker so one bridge is not asked to build 78 circuits
 # at once (run 92: 3.5k pages/h vs 18.6k/h on a healthy direct link).

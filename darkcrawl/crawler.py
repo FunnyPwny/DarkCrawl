@@ -420,14 +420,15 @@ class Crawl:
                                                     name="icon-drainer", daemon=True)
                 self.icon_thread.start()
             # A deep queue keeps every worker busy through main-thread pauses.
-            # Bridged links build circuits slowly: keep the window narrower when a
-            # managed pool is in use (run 92 was overloaded at ~78 in flight).
-            per_worker = config.TOR_BRIDGE_PREFETCH if self.tor_pool is not None \
-                else config.PREFETCH_PER_WORKER
+            # Bridged links build circuits slowly: keep the window narrower for
+            # bridged pools only (direct managed instances behave like the daemon).
+            bridged = self.tor_pool is not None and self.tor_pool.cfg is not None
+            per_worker = config.TOR_BRIDGE_PREFETCH if bridged else config.PREFETCH_PER_WORKER
             self.prefetch = max(4, self.workers * per_worker) if self.executor else 0
             if self.tor_pool is not None:
-                logging.info("Bridged fetch window: %d in flight (%d worker(s) × %d).",
-                             self.prefetch, self.workers, per_worker)
+                logging.info("%s fetch window: %d in flight (%d worker(s) × %d).",
+                             "Bridged" if bridged else "Managed Tor", self.prefetch,
+                             self.workers, per_worker)
             self.fetch_cap = self.prefetch  # fetches in flight (never throttled)
             now = time.time()
             self.budget = {"sites": self.db.mirror_budget_sites(), "at": now}

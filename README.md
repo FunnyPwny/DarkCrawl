@@ -61,7 +61,8 @@ Useful options:
 | `--tor-port N` | Local Tor SOCKS port (default 9050, system tor; Tor Browser uses 9150). Also via `DARKCRAWL_TOR_PORT`. |
 | `--tor-mode MODE` | `auto` (default): use the daemon on `--tor-port` when healthy, else start managed instances; `external`: only the daemon; `managed`: only user-space Tor processes. |
 | `--tor-config FILE` | Bridge TOML for managed Tor (default: `tor_bridges.toml` next to the database). See `tor_bridges.example.toml`. |
-| `--tor-instances N` | Managed Tor processes to start; each needs a distinct bridge line. |
+| `--tor-instances N` | Managed Tor processes to start; each needs a distinct bridge line (or `--tor-direct`). |
+| `--tor-direct` | With managed Tor (or auto, where it forces managed), start direct Tor instances (no bridges) instead of reading `--tor-config`; useful to benchmark several Tor processes. |
 | `--tor-check` | Probe the transports and bootstrap every configured bridge, print a report and exit. |
 | `--max-per-host N` | Cap pages **stored** from one host per run (failures and challenges do not count). |
 | `--max-per-pattern N` | Cap pages per templated path family like `/page/123` (default 50). |
@@ -342,6 +343,13 @@ A failing bridge reports where Tor stopped, e.g. `stuck at 10% (conn)` (bridge
 unreachable) or `stuck at 40% (handshake)` (TLS blocked, often by an
 inspecting proxy), followed by a one-line hint in the Problems list.
 
+Several Tor processes can also run **directly** (no bridges), which is what you
+want on an unrestricted network when benchmarking instance counts:
+`--tor-mode managed --tor-direct --tor-instances 3` (`auto` plus `--tor-direct`
+resolves to managed). Each instance gets its own
+`DataDirectory`, SOCKS and control port; `TOR_MAX_CIRCUITS_PENDING` (default 128)
+sets the per-instance circuit cap.
+
 `--tor-check` prints one line per transport (`OK`, `FAIL`, or `SKIP` when
 lyrebird does not advertise it) plus concrete problems (bootstrap timeouts,
 CDN reset/502 counts, `No more HSDir`, a transport with no bridge line). All
@@ -573,6 +581,7 @@ crawler/
 ├── tests/                offline unit tests, by area: test_crawl, test_database,
 │                         test_captcha_parsing, test_exports, test_triage, test_cli,
 │                         test_tor, test_web, test_docs; shared fakes in helpers.py
+├── tools/bench.py       automated benchmark matrix
 ├── outputs/              exported graphs / CSVs
 ├── urls.sqlite           the database
 ├── pyproject.toml, requirements.txt
@@ -581,6 +590,21 @@ crawler/
 ├── LICENSE               MIT
 └── README.md, DATABASE.md, TRIAGE.md, SECURITY_ANALYSIS.md, HISTORY.md, TESTS.md
 ```
+
+## Benchmark
+
+`tools/bench.py` runs the whole performance matrix automatically: workers,
+prefetch, Tor instances/circuit caps, browser tier, inline icons, then an
+endurance run. Every point gets a fresh database, a log and a row in
+`results.csv`, with a Markdown summary. It needs a working Tor and the
+virtualenv:
+
+```bash
+.venv/bin/python tools/bench.py -h     # all options
+```
+
+By default it runs 60 minutes per point across the full matrix: about 20 hours
+(16 points plus the 4-hour endurance run).
 
 ## Tests
 
@@ -593,7 +617,7 @@ tests start a real server on an ephemeral loopback port against a temporary DB.
 See [TESTS.md](TESTS.md) for the per-module test map and conventions.
 `tests/test_docs.py` keeps the flag table, category list, API list and test names
 in this documentation in sync with the code. Lint/type-check configs live in
-`pyproject.toml`: run `ruff check darkcrawl tests` and `mypy darkcrawl` (the
+`pyproject.toml`: run `ruff check darkcrawl tests` and `mypy darkcrawl tools` (the
 project baseline is 0 known errors; `mypy .` also checks the tests and is not the
 baseline). `E501` (line length) is deliberately not enforced — no formatter runs
 here and most long lines are unsplittable literals.

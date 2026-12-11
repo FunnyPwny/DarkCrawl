@@ -259,6 +259,9 @@ class TestCli(unittest.TestCase):
         self.assertFalse(cli._wants_crawl(
             cli.parse_args(["--search-seeds", "letters", "--tor-mode", "managed",
                             "--tor-instances", "2"])))
+        self.assertFalse(cli._wants_crawl(
+            cli.parse_args(["--search-seeds", "letters", "--tor-direct"])))
+        self.assertTrue(cli.parse_args(["--tor-direct"]).tor_direct)
 
     def test_tor_is_prepared_once_and_reused(self):
         args = cli.parse_args([])

@@ -17,10 +17,10 @@ Useful variants:
 .venv/bin/python -m unittest tests.test_crawl -v      # one file
 .venv/bin/python -m unittest tests.test_web.TestWebServer.test_api_endpoints -v
 .venv/bin/ruff check darkcrawl tests
-.venv/bin/mypy darkcrawl                               # baseline: 0 known errors
+.venv/bin/mypy darkcrawl tools                               # baseline: 0 known errors
 ```
 
-Current suite size: **348 tests** across 11 test modules (`tests/test_*.py`), plus shared fixtures in `tests/helpers.py`.
+Current suite size: **360 tests** across 12 test modules (`tests/test_*.py`), plus shared fixtures in `tests/helpers.py`.
 
 ## Conventions and safety
 
@@ -33,6 +33,7 @@ Current suite size: **348 tests** across 11 test modules (`tests/test_*.py`), pl
 
 | Module | Tests | Focus |
 | --- | ---: | --- |
+| `tests/test_bench.py` | 10 | Benchmark matrix helpers: flags/config builders, winner selection, resume matching, argument validation. |
 | `tests/test_captcha_parsing.py` | 44 | CAPTCHA/challenge detection, URL/path canonicalization, HTML/DOM parsing, fetch redirect safety, Tor probe, title cleanup. |
 | `tests/test_cli.py` | 21 | `--config` loading/validation, progress/console output safety, CLI flags, retry windows, read-only stats/export paths. |
 | `tests/test_crawl.py` | 43 | Crawl loop behavior: escalation, retries/backoff, Tor-down handling, CAPTCHA handling, browser thread isolation, sandbox args, frontier/link recording. |
@@ -41,11 +42,16 @@ Current suite size: **348 tests** across 11 test modules (`tests/test_*.py`), pl
 | `tests/test_exports.py` | 15 | GEXF/GraphML/JSON/CSV/timeline/HTML exports, filtered graphs, community attributes, dynamic graph spells, file safety. |
 | `tests/test_icons.py` | 46 | Icon candidate parsing, byte/signature/size acceptance, identicons, fetch/storage rules, CSAM/triage gating, lock/stop behavior. |
 | `tests/test_seed_search.py` | 21 | Search-engine seeding, pagination/caps, resume state, cooldowns, engine-file validation, excerpt-skip rules. |
-| `tests/test_tor.py` | 28 | Managed bridge config, transport probe, torrc generation, parallel pool/doctor startup, stall diagnostics, redaction, doctor report. |
+| `tests/test_tor.py` | 30 | Managed bridge config, transport probe, torrc generation, parallel pool/doctor startup, stall diagnostics, redaction, doctor report. |
 | `tests/test_triage.py` | 32 | Categorization rules (incl. CSAM/manual labels), language/identifier extraction, operator/mirror/phishing clustering, watch/alerts/reports, wiki yield. |
 | `tests/test_web.py` | 46 | Read-only explorer data layer, graph snapshot/search, API endpoints, CSRF/header guards, static serving, report/download, CSAM excerpt withholding. |
 
 ## Detailed map
+
+### `tests/test_bench.py` (5)
+`tools/bench.py` matrix logic, without Tor or a crawl.
+
+- `TestBenchHelpers` (10): flags per tier/Tor mode, circuit cap only for managed, healthy-winner selection keeps the fallback and skips forced runs, resume compares seed/minutes/settings, positive argument validation, CSV round-trip, DB metrics (percentiles/errors/empty), Tor endpoint pid scoping, broken-run detection, winner seed/minutes filtering.
 
 ### `tests/test_captcha_parsing.py` (38)
 Low-level parsing and safety primitives.
@@ -121,15 +127,15 @@ Classification, clustering, analyst workflow and wiki priority.
 - `TestAnalystWatchReports` (10): multilingual terms/fuzzy titles, labels and metrics, watch alerts, triage history/alerts end-to-end, requeue watched roots, wallet scripthash/local Electrum lookup, case report, unknown labels are not a metric category, watch upserts return the current id and base58 matching is case-sensitive, wallet amounts tolerate null/junk.
 - `TestWikiYield` (4): wiki titles boost yield, clone family votes once, flagged hosts get no score, wiki strategy orders by yield.
 
-### `tests/test_tor.py` (28)
+### `tests/test_tor.py` (29)
 Managed Tor processes, bridge configuration and transport diagnostics.
 
 - `TestBridgeConfig` (10): preference ordering and defaults, missing explicit file, no implicit file, unknown transports, duplicate labels, line/transport mismatch, duplicate bridges opt-in, bridge redaction, strict numeric settings, unknown settings and multi-line bridge lines rejected.
 - `TestTransportProbe` (2): `CMETHOD` parsing from the PT protocol, missing binary reported without raising.
 - `TestTorInstance` (5): generated torrc enables `ExtendedErrors`, `UseBridges`, the bridge, the circuit cap and no daemon/user directives; direct mode disables bridges; a failure names the stalled bootstrap phase; a restart discards the previous bootstrap log; clearing the process mid-check does not crash the health check.
-- `TestTorPool` (6): only healthy instances are picked and `None` when all are down; status snapshots contain no bridge secret; parallel startup keeps preference order and skips failing bridges; duplicate bridges run only when allowed; instance directories are unique and labels sanitised; startup is cancelled by the stop event.
+- `TestTorPool` (7): only healthy instances are picked and `None` when all are down; status snapshots contain no bridge secret; parallel startup keeps preference order and skips failing bridges; duplicate bridges run only when allowed; instance directories are unique and labels sanitised; startup is cancelled by the stop event, a direct pool has one slot per instance.
 - `TestDoctorRuns` (3): doctor candidates overlap in time and keep display order; ports stay reserved until released; a stalled candidate gets a concrete hint.
-- `TestDoctorReport` (2): status/selection/problem formatting; an empty selection is a failure.
+- `TestDoctorReport` (3): status/selection/problem formatting; an empty selection is a failure; a working direct probe does not satisfy a bridge check.
 
 ### `tests/test_web.py` (31)
 Read-only web explorer and analyst API.

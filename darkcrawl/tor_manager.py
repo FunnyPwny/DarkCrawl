@@ -369,7 +369,7 @@ class TorInstance:
             "CookieAuthentication 1",
             # With many workers the default (32) saturates and healthy hosts
             # time out inside the local Tor (see README "Tor settings").
-            "MaxClientCircuitsPending 128",
+            f"MaxClientCircuitsPending {config.TOR_MAX_CIRCUITS_PENDING}",
             # stdout is redirected to log_path by start(): torrc quoting rules
             # do not apply to a Log file path, so a quoted path is taken literally.
             "Log notice stdout",
@@ -540,13 +540,18 @@ class DoctorReport:
 
     @property
     def ok(self) -> bool:
-        return bool(self.selected)
+        if self.configured:
+            # A bridge config was requested: a working direct connection is not
+            # a usable bridged crawl (and the crawl would run without bridges).
+            return bool(self.selected)
+        # Direct-only check (--tor-check --tor-direct).
+        return any(result["status"] == "OK" for result in self.results)
 
 
 _INSTANCE_IDS = itertools.count(1)
 
 
-def _new_instance(cfg: BridgeConfig, bridge: Bridge | None, *, use_bridges: bool,
+def _new_instance(cfg: BridgeConfig | None, bridge: Bridge | None, *, use_bridges: bool,
                   directory: Path | None = None) -> TorInstance:
     transport = bridge.transport if bridge else "direct"
     label = bridge.label if bridge else "direct"
@@ -561,6 +566,8 @@ def _new_instance(cfg: BridgeConfig, bridge: Bridge | None, *, use_bridges: bool
     except BaseException:
         _release_ports(socks_port)
         raise
+    if bridge is None:
+        label = f"direct-{socks_port}"  # several direct instances must stay distinct
     return TorInstance(label, transport, bridge, socks_port, control_port, data_dir,
                        use_bridges=use_bridges)
 
@@ -599,7 +606,7 @@ def _doctor_result(bridge: Bridge | None, instance: TorInstance, ok: bool,
             "detail": detail, "seconds": seconds, "stats": stats}
 
 
-def _check_candidate(cfg: BridgeConfig, bridge: Bridge | None, timeout: float,
+def _check_candidate(cfg: BridgeConfig | None, bridge: Bridge | None, timeout: float,
                      stop: threading.Event | None = None) -> dict:
     """Bootstrap one throwaway instance (direct when ``bridge`` is None)."""
     instance = None
@@ -626,23 +633,23 @@ def _check_candidate(cfg: BridgeConfig, bridge: Bridge | None, timeout: float,
             instance.stop(cleanup=True)
 
 
-def run_doctor(cfg: BridgeConfig, *, timeout: float | None = None,
+def run_doctor(cfg: BridgeConfig | None, *, timeout: float | None = None,
                include_direct: bool = True) -> DoctorReport:
     """Start a throwaway Tor per bridge and report which transports work.
 
     Candidates run in parallel: the whole check costs about one bootstrap
     timeout, not one per bridge (a bridged bootstrap easily takes 1-2 min).
     """
-    timeout = timeout or cfg.bootstrap_timeout
+    timeout = timeout or (cfg.bootstrap_timeout if cfg else config.TOR_BOOTSTRAP_TIMEOUT)
     probe = probe_transports()
     supported = probe["transports"]
-    configured = cfg.transports()
+    configured = cfg.transports() if cfg else []
 
     # One slot per line of the report, in display order.
     plan: list[tuple[Bridge | None, dict | None]] = []
     if include_direct:
         plan.append((None, None))
-    for bridge in cfg.ordered_bridges():
+    for bridge in (cfg.ordered_bridges() if cfg else []):
         if supported and bridge.transport not in supported:
             plan.append((bridge, {
                 "transport": bridge.transport, "label": bridge.label, "status": "SKIP",
@@ -678,11 +685,14 @@ def run_doctor(cfg: BridgeConfig, *, timeout: float | None = None,
                 if bridge is not None and result is not None and result["status"] == "OK"]
 
     problems = []
-    if not selected:
-        problems.append("no configured bridge bootstrapped; the crawl cannot use Tor")
-    elif len(selected) < 2:
-        problems.append("only one working bridge; run with --workers 10-16 "
-                        "(bridged circuits are slow) and add a second bridge when possible")
+    if cfg is not None:
+        if not selected:
+            problems.append("no configured bridge bootstrapped; the crawl cannot use Tor")
+        elif len(selected) < 2:
+            problems.append("only one working bridge; run with --workers 10-16 "
+                            "(bridged circuits are slow) and add a second bridge when possible")
+    elif not any(r["status"] == "OK" for r in final):
+        problems.append("the direct Tor connection did not bootstrap")
     for result in final:
         stats = result.get("stats") or {}
         errors = sum(stats.get(k, 0) for k in ("cdn_502", "cdn_reset", "cdn_eof"))
@@ -696,10 +706,11 @@ def run_doctor(cfg: BridgeConfig, *, timeout: float | None = None,
             advice = STALL_ADVICE.get(tag) if tag else None
             if advice:
                 problems.append(f"{result['label']}: {advice}")
-    for transport in SUPPORTED_TRANSPORTS:
-        if transport in supported and transport not in configured:
-            problems.append(f"{transport} is supported by lyrebird but has no bridge line "
-                            f"in {cfg.source}")
+    if cfg is not None:
+        for transport in SUPPORTED_TRANSPORTS:
+            if transport in supported and transport not in configured:
+                problems.append(f"{transport} is supported by lyrebird but has no bridge "
+                                f"line in {cfg.source}")
     if not supported and probe.get("error"):
         problems.append(probe["error"])
 
@@ -725,6 +736,8 @@ def format_doctor_report(report: DoctorReport) -> str:
     if report.selected:
         chosen = ", ".join(f"{b.transport}/{b.label}" for b in report.selected)
         lines.append(f"  selected: {chosen}")
+    elif any(r["status"] == "OK" for r in report.results):
+        lines.append("  selected: direct")
     else:
         lines.append("  selected: none")
     if report.problems:
@@ -740,10 +753,12 @@ def format_doctor_report(report: DoctorReport) -> str:
 class TorPool:
     """A small set of independent Tor processes used by the crawl workers."""
 
-    def __init__(self, cfg: BridgeConfig, count: int | None = None,
+    def __init__(self, cfg: BridgeConfig | None, count: int | None = None,
                  status_path=None):
         self.cfg = cfg
-        self.count = max(1, int(count or cfg.instances))
+        self.count = max(1, int(count or (cfg.instances if cfg else config.TOR_INSTANCES)))
+        self.bootstrap_timeout = (cfg.bootstrap_timeout if cfg
+                                  else config.TOR_BOOTSTRAP_TIMEOUT)
         self.status_path = Path(status_path) if status_path else None
         self.instances: list[TorInstance] = []
         self.problems: list[str] = []
@@ -755,18 +770,19 @@ class TorPool:
 
     # -- lifecycle
 
-    def _boot_instance(self, bridge: Bridge,
+    def _boot_instance(self, bridge: Bridge | None,
                        stop: threading.Event | None = None) -> TorInstance | None:
         instance = None
         try:
-            instance = _new_instance(self.cfg, bridge, use_bridges=True)
+            instance = _new_instance(self.cfg, bridge, use_bridges=bridge is not None)
             instance.start()
-            ok = instance.wait_bootstrapped(self.cfg.bootstrap_timeout, stop=stop)
+            ok = instance.wait_bootstrapped(self.bootstrap_timeout, stop=stop)
             if ok:
                 ok = instance.ok()
         except Exception as e:  # noqa: BLE001
             if instance is None:
-                self.problems.append(f"{bridge.label}: {type(e).__name__}")
+                self.problems.append(f"{bridge.label if bridge else 'direct'}: "
+                                     f"{type(e).__name__}")
                 return None
             instance.last_error = type(e).__name__
             ok = False
@@ -774,11 +790,12 @@ class TorPool:
             instance.healthy = True
             instance.failures = 0
             return instance
-        self.problems.append(f"{bridge.label}: {instance.last_error or 'did not bootstrap'}")
+        self.problems.append(f"{bridge.label if bridge else 'direct'}: "
+                             f"{instance.last_error or 'did not bootstrap'}")
         instance.stop(cleanup=True)
         return None
 
-    def _start_instances(self, ordered: list[Bridge]) -> list[TorInstance]:
+    def _start_instances(self, ordered: list[Bridge | None]) -> list[TorInstance]:
         """Bootstrap up to ``count`` instances in parallel, in preference order.
 
         At most ``count`` bootstraps run at once; when ``count`` bridges are
@@ -844,9 +861,11 @@ class TorPool:
             extra.stop(cleanup=True)
         return chosen
 
-    def _candidate_bridges(self) -> list[Bridge]:
-        """Bridges in preference order, de-duplicated unless explicitly allowed."""
-        distinct: list[Bridge] = []
+    def _candidate_bridges(self) -> list[Bridge | None]:
+        """Bridges in preference order (or N direct slots), de-duplicated."""
+        if self.cfg is None:
+            return [None] * self.count
+        distinct: list[Bridge | None] = []
         seen: set[str] = set()
         for bridge in self.cfg.ordered_bridges():
             if bridge.line not in seen:
@@ -973,7 +992,7 @@ class TorPool:
                         instance.socks_port, instance.control_port = socks_port, control_port
                         instance._ports_released = False
                         instance.start()
-                    ok = instance.wait_bootstrapped(self.cfg.bootstrap_timeout)
+                    ok = instance.wait_bootstrapped(self.bootstrap_timeout)
                     if self._stop.is_set():
                         instance.stop(cleanup=False)
                         return

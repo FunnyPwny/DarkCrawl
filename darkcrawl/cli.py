@@ -77,7 +77,7 @@ _SEED_ONLY_FLAGS = {"search_seeds", "search_seeds_full", "search_seeds_max_pages
                     "debug", "quiet", "color", "config",
                     # Tor settings configure the invocation, not the crawl intent:
                     # seeding with --tor-mode managed must still exit after seeding.
-                    "tor_port", "tor_mode", "tor_config", "tor_instances"}
+                    "tor_port", "tor_mode", "tor_config", "tor_instances", "tor_direct"}
 
 
 def _wants_crawl(args) -> bool:
@@ -155,6 +155,10 @@ def parse_args(argv: list | None = None):
                         help="Managed Tor processes to start (default: the bridge file's "
                              "instances value, else TOR_INSTANCES = 2). Each instance needs "
                              "a distinct bridge.")
+    parser.add_argument("--tor-direct", action="store_true",
+                        help="With managed Tor (or auto, where it forces managed): start direct Tor "
+                             "instances (no bridges) instead of reading --tor-config. "
+                             "Useful to benchmark several Tor processes.")
     parser.add_argument("--tor-check", action="store_true",
                         help="Probe the pluggable transports and bootstrap each configured "
                              "bridge, print a report and exit (no crawl).")
@@ -368,8 +372,13 @@ def _prepare_tor(args, db: Database, session, allow_browser: bool = True):
     from .tor_manager import BridgeConfigError, TorError, TorPool, load_bridge_config
 
     mode = args.tor_mode
+    if args.tor_direct:
+        if mode == "auto":
+            mode = "managed"  # explicit instances were requested
+        elif mode == "external":
+            logging.warning("--tor-direct is ignored with --tor-mode external.")
     bridge_cfg = None
-    if mode in ("managed", "auto"):
+    if mode in ("managed", "auto") and not args.tor_direct:
         try:
             bridge_cfg = load_bridge_config(args.tor_config, db_path=args.path)
         except BridgeConfigError as e:
@@ -393,18 +402,23 @@ def _prepare_tor(args, db: Database, session, allow_browser: bool = True):
             return None, None, None
 
     if mode == "managed":
-        if bridge_cfg is None:
-            logging.error("--tor-mode managed needs --tor-config FILE "
-                          "(see tor_bridges.example.toml).")
-            return None, None, None
         status_path = Path(str(args.path)).expanduser().parent / "tor_status.json"
-        wanted = args.tor_instances or bridge_cfg.instances
-        logging.info("Tor: bootstrapping up to %d instance(s) from %s (%d bridge(s): %s); "
-                     "this can take 1-2 minutes...", wanted, bridge_cfg.source,
-                     len(bridge_cfg.bridges), ", ".join(bridge_cfg.transports()))
+        if args.tor_direct:
+            wanted = args.tor_instances or config.TOR_INSTANCES
+            logging.info("Tor: bootstrapping up to %d direct instance(s); "
+                         "this can take 1-2 minutes...", wanted)
+        else:
+            if bridge_cfg is None:
+                logging.error("--tor-mode managed needs --tor-config FILE or --tor-direct "
+                              "(see tor_bridges.example.toml).")
+                return None, None, None
+            wanted = args.tor_instances or bridge_cfg.instances
+            logging.info("Tor: bootstrapping up to %d instance(s) from %s (%d bridge(s): %s); "
+                         "this can take 1-2 minutes...", wanted, bridge_cfg.source,
+                         len(bridge_cfg.bridges), ", ".join(bridge_cfg.transports()))
         try:
-            pool = TorPool(bridge_cfg, count=args.tor_instances,
-                           status_path=status_path).start()
+            pool = TorPool(None if args.tor_direct else bridge_cfg,
+                           count=args.tor_instances, status_path=status_path).start()
         except TorError as e:
             if stop_event.is_set():
                 logging.info("Stopped during Tor bootstrap.")
@@ -423,7 +437,13 @@ def _prepare_tor(args, db: Database, session, allow_browser: bool = True):
         if len(pool.instances) < wanted:
             logging.warning("Tor: only %d of %d requested instance(s) bootstrapped.",
                             len(pool.instances), wanted)
-        if args.workers > 10 * len(pool.instances):
+        if args.tor_direct:
+            if args.workers > 20 * len(pool.instances):
+                logging.warning("--workers %d over %d direct Tor instance(s) is %d each; "
+                                "add instances or lower --workers.",
+                                args.workers, len(pool.instances),
+                                args.workers // len(pool.instances))
+        elif args.workers > 10 * len(pool.instances):
             logging.warning("--workers %d over %d bridge(s) is %d per bridge; bridged "
                             "circuits prefer at most 10-12 each.",
                             args.workers, len(pool.instances),
@@ -675,13 +695,16 @@ def _startup_banner(args, crawling: bool = True, read_only: bool = False) -> Non
                  "host cooldown %ss", max(1, args.workers), tier, args.strategy,
                  args.max_depth or "unlimited", args.max_hours or "none",
                  args.host_cooldown)
-    if args.tor_mode == "managed":
-        tor_line = f"Tor: mode managed · bridges from {args.tor_config or 'tor_bridges.toml'}"
-    elif args.tor_mode == "external":
+    mode = "managed" if (args.tor_direct and args.tor_mode == "auto") else args.tor_mode
+    if mode == "managed":
+        source = ("direct instances" if args.tor_direct
+                  else f"bridges from {args.tor_config or 'tor_bridges.toml'}")
+        tor_line = f"Tor: mode managed · {source}"
+    elif mode == "external":
         tor_line = f"Tor: mode external · SOCKS 127.0.0.1:{args.tor_port}"
     else:
         tor_line = (f"Tor: mode auto · external SOCKS 127.0.0.1:{args.tor_port} "
-                    "(managed bridges if it fails)")
+                    "(managed Tor if it fails)")
     logging.info("%s%s", tor_line, " · browser tier off" if args.light_only else "")
     if args.targets:
         logging.info("Targets: %d starting URL(s)", len(args.targets))
@@ -698,12 +721,14 @@ def _run_tor_check(args) -> int:
         probe_transports,
         run_doctor,
     )
-    try:
-        cfg = load_bridge_config(args.tor_config, db_path=args.path)
-    except BridgeConfigError as e:
-        print(f"Invalid bridge config: {e}", file=sys.stderr)
-        return 2
-    if cfg is None:
+    cfg = None
+    if not args.tor_direct:
+        try:
+            cfg = load_bridge_config(args.tor_config, db_path=args.path)
+        except BridgeConfigError as e:
+            print(f"Invalid bridge config: {e}", file=sys.stderr)
+            return 2
+    if cfg is None and not args.tor_direct:
         probe = probe_transports()
         transports = ", ".join(sorted(probe.get("transports") or {})) or (
             probe.get("error") or "none")
@@ -713,7 +738,9 @@ def _run_tor_check(args) -> int:
         print("  no bridge config found (tor_bridges.toml); nothing to bootstrap")
         return 1
     try:
-        report = run_doctor(cfg, timeout=cfg.bootstrap_timeout, include_direct=True)
+        report = (run_doctor(None, timeout=config.TOR_BOOTSTRAP_TIMEOUT, include_direct=True)
+                  if cfg is None
+                  else run_doctor(cfg, timeout=cfg.bootstrap_timeout, include_direct=True))
     except KeyboardInterrupt:
         print("Stopped.", file=sys.stderr)
         return 130

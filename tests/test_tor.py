@@ -7,6 +7,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
+from darkcrawl import config
 from darkcrawl.tor_manager import (
     Bridge,
     BridgeConfig,
@@ -349,6 +350,11 @@ class TestTorPool(unittest.TestCase):
                 pool.start()
             self.assertLess(time.monotonic() - started, 5)
 
+    def test_direct_pool_has_one_slot_per_instance(self):
+        pool = TorPool(None, count=3)
+        self.assertEqual(pool._candidate_bridges(), [None, None, None])
+        self.assertEqual(pool.bootstrap_timeout, config.TOR_BOOTSTRAP_TIMEOUT)
+
     def test_pick_never_returns_an_unhealthy_instance(self):
         pool = TorPool(self.cfg(), count=2)
         good, bad = self.fake("good", True), self.fake("bad", False)
@@ -445,6 +451,16 @@ class TestDoctorReport(unittest.TestCase):
         self.assertIn("only one working bridge", text)
         self.assertNotIn("SECRET", text)
         self.assertTrue(report.ok)
+
+    def test_direct_ok_does_not_satisfy_a_bridge_check(self):
+        report = DoctorReport(
+            {"binary": "x", "version": None, "transports": {}, "error": None},
+            [{"transport": "direct", "label": "direct", "status": "OK", "detail": "",
+              "seconds": 1.0, "stats": {}},
+             {"transport": "obfs4", "label": "b", "status": "FAIL", "detail": "",
+              "seconds": 1.0, "stats": {}}],
+            [], ["no configured bridge bootstrapped"], ["obfs4"])
+        self.assertFalse(report.ok)  # bridges were requested and none works
 
     def test_empty_selection_is_not_ok(self):
         report = DoctorReport({"binary": "x", "version": None, "transports": {},

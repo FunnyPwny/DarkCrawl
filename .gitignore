@@ -14,6 +14,7 @@ __pycache__/
 
 # generated exports (multi-GB)
 outputs/
+bench-results/
 
 # local config overrides (config.example.toml is tracked)
 config.toml
