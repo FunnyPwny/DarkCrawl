@@ -200,7 +200,8 @@ class TestTorInstance(unittest.TestCase):
         inst.data_dir.mkdir(parents=True, exist_ok=True)
         inst.log_path.write_text("Bootstrapped 100% (done): Done\n", encoding="utf-8")
         fake = SimpleNamespace(poll=lambda: None, pid=123)
-        with mock.patch("darkcrawl.tor_manager.subprocess.Popen", return_value=fake):
+        with mock.patch("darkcrawl.tor_manager.TOR_BINARY", "/bin/sh"), \
+             mock.patch("darkcrawl.tor_manager.subprocess.Popen", return_value=fake):
             inst.start()
         try:
             # A stale "100%" would make a restarted instance look healthy at once.

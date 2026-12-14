@@ -82,6 +82,8 @@ class TestSettingsFile(unittest.TestCase):
     def test_shipped_config_toml_is_valid_and_sets_cli_defaults(self):
         from darkcrawl import cli
         path = os.path.join(ROOT, "config.toml")
+        if not os.path.exists(path):
+            self.skipTest("config.toml is a local, git-ignored file")
         applied = config.load_overrides(path)
         self.assertEqual(applied["HOST_BACKOFF_MAX"], 604800)   # 7 days: cemetery hosts
         self.assertEqual(applied["MAX_PER_HOST"], 2000)         # starve trap hosts
