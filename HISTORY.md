@@ -221,7 +221,10 @@ fetched and stored images of newly flagged hosts are dropped.
   alert timestamps are UTC; `--search-seeds` gives a clear message instead of a
   traceback on Python 3.10; the networkx floor is 3.4 (the code uses the `edges`
   keyword).
-- **Docs, CI and tests**: a CI workflow (tests, ruff, mypy); README/DATABASE/
+- **Requirements and CI**: Python 3.11+ is required (3.10 is end-of-life;
+  the tomllib fallbacks are gone) and the CI workflow runs on pushes to `main`
+  and pull requests (tests on 3.11/3.13, pinned ruff and mypy).
+- **Docs and tests**: README/DATABASE/
   TRIAGE/TESTS drift fixed (`PRAGMA optimize`, triage duration, index and
   column tables, test module list); `test_docs.py` now guards version
   consistency, `config.example.toml` against `config.TUNABLES` and the test

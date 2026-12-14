@@ -17,7 +17,7 @@ import html
 import os
 import platform
 import time
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 from . import __version__
 from .categorize import CATEGORIES
@@ -45,7 +45,7 @@ def _t(ts) -> str:
     if not ts:
         return "—"
     try:
-        return datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+        return datetime.fromtimestamp(ts, UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
     except (TypeError, ValueError, OSError, OverflowError):
         return "—"
 

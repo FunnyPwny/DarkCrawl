@@ -31,7 +31,7 @@ daemon, enabled at boot). Tor Browser's port 9150 also works — select it with
 Tor Browser being connected.
 Optional: `pip install -e .` to get a `darkcrawl` command;
 this path is not exercised by the offline test suite. The package metadata allows
-Python 3.10, but `--config` needs Python 3.11+ because it uses `tomllib`.
+Python 3.11+ (3.10 is end-of-life and no longer supported).
 The SQLite schema, frontier state machine and maintenance queries are documented
 in [DATABASE.md](DATABASE.md); how communities, categories, clones and redirectors
 are decided is in [TRIAGE.md](TRIAGE.md).

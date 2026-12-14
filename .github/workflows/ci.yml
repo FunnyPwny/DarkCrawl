@@ -1,12 +1,20 @@
 name: CI
 
+# Pushes to main and every pull request. Other branches do not spend minutes.
 on:
   push:
+    branches: [main]
   pull_request:
+
+# A newer push to the same branch/PR cancels the previous run.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   tests:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -16,22 +24,26 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
-      - name: Install dependencies
+      # Install the package itself (pyproject ranges) rather than the exact pins
+      # of one machine: CI also checks that a normal install works.
+      - name: Install
         run: |
           python -m pip install --upgrade pip
-          pip install -r requirements.txt
+          pip install -e .
       - name: Offline test suite
         run: python -m unittest discover -s tests -v
 
   lint:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
       - name: Install lint tools
-        run: pip install ruff mypy
+        # Pinned: an unpinned tool release must not turn the build red.
+        run: pip install "ruff==0.17.6" "mypy==2.4.1"
       - name: Ruff
         run: ruff check darkcrawl tools tests
       - name: Mypy

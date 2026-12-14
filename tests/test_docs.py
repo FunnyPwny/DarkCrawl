@@ -82,10 +82,7 @@ class TestDocumentedValues(unittest.TestCase):
                       "pyproject.toml and darkcrawl.__version__ disagree")
 
     def test_config_example_lists_every_tunable(self):
-        try:
-            import tomllib
-        except ModuleNotFoundError:
-            self.skipTest("tomllib needs Python 3.11+")
+        import tomllib
         example = tomllib.loads(read("config.example.toml"))
         self.assertEqual(sorted(set(config.TUNABLES) - set(example)), [],
                          "tunables missing from config.example.toml")

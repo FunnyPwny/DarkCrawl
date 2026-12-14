@@ -87,10 +87,7 @@ def _check_engine_url(url: str, domain: str, what: str, needs_q: bool = True) ->
 
 def load_engines(path) -> list[Engine]:
     """Load and validate the engine list (see search_engines.example.toml)."""
-    try:
-        import tomllib
-    except ModuleNotFoundError:  # Python 3.10
-        raise ValueError("search-engine files need Python 3.11 or newer (tomllib)") from None
+    import tomllib
     with open(path, "rb") as fh:
         data = tomllib.load(fh)
     engines = []

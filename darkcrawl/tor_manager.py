@@ -144,10 +144,7 @@ def load_bridge_config(path=None, db_path=None) -> BridgeConfig | None:
             raise BridgeConfigError(f"bridge config not found: {path}")
         return None
 
-    try:
-        import tomllib
-    except ModuleNotFoundError:  # Python 3.10
-        raise BridgeConfigError("bridge config needs Python 3.11 or newer (tomllib)") from None
+    import tomllib
 
     try:
         with open(found, "rb") as fh:

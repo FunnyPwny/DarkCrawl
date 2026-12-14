@@ -191,10 +191,7 @@ def load_overrides(path) -> dict:
     applied. Consumers read these attributes at call time, so the override
     reaches the whole crawl.
     """
-    try:
-        import tomllib
-    except ModuleNotFoundError:  # Python 3.10
-        raise ValueError("settings files need Python 3.11 or newer (tomllib)") from None
+    import tomllib
     with open(path, "rb") as fh:
         data = tomllib.load(fh)
     checked = {}
