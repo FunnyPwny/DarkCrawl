@@ -130,6 +130,17 @@ class TestProgress(unittest.TestCase):
         with self.assertRaises(ValueError):
             console.progress("Nope", f"http://{HOST_A}/")
 
+    def test_explicit_color_mode_wins_over_force_color(self):
+        from darkcrawl import console
+        try:
+            with mock.patch.dict(os.environ, {"FORCE_COLOR": "1"}):
+                console.configure("never")
+                self.assertFalse(console.enabled())
+                console.configure("auto")
+                self.assertTrue(console.enabled())
+        finally:
+            console.configure("auto")
+
     def test_ctrl_c_does_not_log_each_queued_page(self):
         import logging
         with tempfile.TemporaryDirectory() as tmp:

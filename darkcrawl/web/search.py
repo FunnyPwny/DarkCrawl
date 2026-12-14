@@ -104,6 +104,7 @@ def build(db_path, out_path) -> dict:
     tmp = Path(str(out_path) + f".{os.getpid()}.tmp")
     tmp.unlink(missing_ok=True)
     out = sqlite3.connect(tmp)
+    ok = False
     try:
         out.executescript("""
             PRAGMA journal_mode=OFF; PRAGMA synchronous=OFF;
@@ -165,10 +166,14 @@ def build(db_path, out_path) -> dict:
         out.executemany("INSERT INTO meta VALUES (?, ?)",
                         [("built_at", time.time()), ("hosts", rows), ("build_seconds", seconds)])
         out.commit()
+        ok = True
     finally:
         out.close()
         if src is not None:
             src.close()
+        if not ok:
+            # A failed rebuild must not leave a multi-GB temp file behind.
+            tmp.unlink(missing_ok=True)
     os.replace(tmp, out_path)
     return {"hosts": rows, "seconds": seconds}
 

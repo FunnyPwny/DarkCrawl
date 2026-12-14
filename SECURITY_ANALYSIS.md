@@ -39,8 +39,9 @@ The crawler deliberately keeps little:
 lines: keep it mode 0600 (it is git-ignored). Managed Tor writes
 `tor_status.json` next to the database (instance labels, transports, ports and
 health only - never bridge lines), and per-instance `DataDirectory`/torrc/log
-under `~/.cache/darkcrawl/tor` (0700, removed when the instance stops). Bridge
-lines are redacted from every log and report.
+under `~/.cache/darkcrawl/tor` (0700, removed when the instance stops).
+`--tor-direct` instances use the same directories without any bridge line.
+Bridge lines are redacted from every log and report.
 
 This keeps the damage from a bad fetch small and makes the database a metadata
 store, not a copy of the content.
@@ -300,8 +301,10 @@ or changes analyst labels.
 - Case reports carry a SHA-256 digest.
 - The analyst database is separate from the crawl database.
 
-**Residual risk:** neither database is encrypted, and file permissions are the
-operating system's default. Use an encrypted disk for investigation work (O-6).
+**Residual risk:** neither database is encrypted. The analyst database, the
+seed-search state file and compaction backups are created mode 0600; the crawl
+database and exports keep the operating system's default. Use an encrypted disk
+for investigation work (O-6).
 
 ### A12b. Hostile images (site icons)
 

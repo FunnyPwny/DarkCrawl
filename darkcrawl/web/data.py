@@ -427,6 +427,10 @@ def _host_detail(db, domain):
             parsed_terms = json.loads(terms or "[]")
         except (TypeError, ValueError):  # a corrupt legacy row must not 500 the host page
             parsed_terms = []
+        if cat == "csam_suspected":
+            # The matched terms are CSAM wording from the host: withhold them too,
+            # like the excerpt (SECURITY_ANALYSIS.md §2).
+            parsed_terms = []
         category = {"key": cat, "label": CATEGORIES.get(cat, (cat,))[0], "score": score,
                     "method": method, "secondary": secondary,
                     "secondary_label": CATEGORIES.get(secondary, (secondary,))[0] if secondary else None,

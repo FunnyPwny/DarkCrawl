@@ -81,6 +81,7 @@ Identity rules:
 | `failures` | INTEGER | Consecutive failures; cleared to 0 on success. |
 | `next_retry_at` | REAL | Earliest time the host may be selected again; NULL means no backoff. |
 | `done_count` | INTEGER | Number of pages in state `done`; maintained by trigger `trg_frontier_done_count`. |
+| `last_attempt_id`, `last_attempt_ok` | INTEGER | Latest fetch attempt across the host's pages (1 = succeeded, 0 = failed), maintained by `log_attempt()`. The icon queue and triage liveness read these instead of regrouping the whole `fetch_attempts` table. Added by an in-place migration on older databases. |
 
 Backoff is `min(maximum, base * 2 ** (failures - 1))`. `config.py` defaults:
 normal hosts 60 s → 86400 s, CAPTCHA hosts 300 s → 21600 s. The `config.toml` in
@@ -173,8 +174,8 @@ Read-only commands (`--stats`, exports) do not create a run row.
 | `tor_instance` | TEXT | Managed Tor instance label (NULL for the external daemon). Added by an in-place migration on older databases. |
 | `tor_transport` | TEXT | Bridge transport used (`obfs4`, `snowflake`, `meek_lite`, `webtunnel`, `direct`). |
 
-Indexed by `(run_id)`, `(at)`, and `(page_id, id)` (the last serves the icon
-queue's "latest attempt per site" lookup).
+Indexed by `(run_id)`, `(at)`, and `(page_id, id)` (the last serves per-page
+attempt history and the one-time backfill of `wiki.last_attempt_*`).
 
 ### `change_counter` — explorer graph change detector
 
@@ -367,6 +368,7 @@ explorer may write here — and only here.
 | `idx_links_dst (dst_page_id)` | Inlink count used for `frontier.priority`. |
 | `idx_links_dst_site (dst_site_id, src_site_id)` | Inbound host links (explorer host page, `--stats` top hubs) without a full scan. |
 | *(no separate index)* | Pages per host are served by the `UNIQUE(site_id, scheme, path)` index. |
+| `idx_pages_content_hash (content_hash, site_id, content_bytes)` (partial) | Clone/mirror detection groups pages by content hash; the extra columns keep it index-only instead of scanning every page. |
 | `idx_directories_crawled (last_crawled)` | Stale-page recrawl. |
 | `idx_attempts_run (run_id)` | Attempts per run. |
 | `idx_host_categories_category (category)` | Hosts per category (explorer filter). |
@@ -540,7 +542,8 @@ HAVING w.done_count <> actual_done;
   results or `COMMIT_SECONDS`, whichever comes first), and a pending batch is committed
   even while the crawler waits for Tor, so other writers are not locked out for long. The `-wal` and `-shm` sidecar files belong to the DB — keep
   them together until a clean close checkpoints WAL.
-- `close()` runs `wal_checkpoint(TRUNCATE)` and `ANALYZE`. Always shut the crawler
+- `close()` runs `wal_checkpoint(TRUNCATE)` and `PRAGMA optimize` (which only runs
+  `ANALYZE` when the planner would benefit). Always shut the crawler
   down cleanly (Ctrl-C) before copying files.
 - Back up `analyst.sqlite` separately: it is small and holds the only irreplaceable
   analyst work (labels, manual tags, watchlists, alert acknowledgements). The crawl

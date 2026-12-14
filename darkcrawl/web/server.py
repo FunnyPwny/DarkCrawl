@@ -206,7 +206,9 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Security-Policy",
                          "default-src 'self'; script-src 'self'; "
                          f"style-src 'self' {FORCE_GRAPH_STYLE_HASHES}; "
-                         "img-src 'self' data:; connect-src 'self'")
+                         "img-src 'self' data:; connect-src 'self'; "
+                         "frame-ancestors 'none'")
+        self.send_header("X-Frame-Options", "DENY")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "no-referrer")
         super().end_headers()

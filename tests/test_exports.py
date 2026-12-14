@@ -145,6 +145,17 @@ class TestExports(unittest.TestCase):
         self.assertTrue(rows[0].startswith("domain,title,pagerank"))
         self.assertEqual(len(rows), 3)
 
+    def test_export_analysis_csv_has_a_header_when_empty(self):
+        empty = Database(os.path.join(self.tmp.name, "empty.sqlite"))
+        try:
+            path = os.path.join(self.tmp.name, "empty.csv")
+            exporters.export_analysis(empty, path)
+            rows = Path(path).read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(rows), 1)
+            self.assertTrue(rows[0].startswith("domain,title,pagerank"))
+        finally:
+            empty.close()
+
     def test_exports_are_not_private_files(self):
         path = os.path.join(self.tmp.name, "out.csv")
         old = os.umask(0o022)

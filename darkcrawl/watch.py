@@ -46,7 +46,7 @@ def generate_alerts(analyst, ctx: dict) -> int:
     if not watches:
         return 0
     domain_of, site_of = ctx["domain_of"], ctx["site_of"]
-    day = time.strftime("%Y-%m-%d %H:%M")
+    day = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime())
     rows = []
 
     def invert(mapping: dict) -> dict:

@@ -95,6 +95,10 @@ def compact(path: str, apply: bool = False) -> dict:
         dst.close()
         src.close()
     shutil.copymode(db_path, backup)
+    try:
+        backup.chmod(0o600)  # a full copy of the investigation database
+    except OSError:
+        pass
     logging.info("Backup written to %s", backup)
     conn = sqlite3.connect(db_path, timeout=30)
     try:

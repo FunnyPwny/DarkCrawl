@@ -235,6 +235,14 @@ class TestTriage(unittest.TestCase):
         self.assertIn(("telegram", "darkshop_bot"), found)
         self.assertFalse(any("2x" in v for _k, v in found))
 
+    def test_written_64_hex_fingerprint_is_kept_whole(self):
+        from darkcrawl import operators
+        groups = ["0123", "4567", "89AB", "CDEF"] * 4  # v5/v6: 16 groups
+        found = operators.extract_identifiers(
+            "<p>Fingerprint: " + " ".join(groups) + "</p>")
+        self.assertIn(("pgp", "".join(groups)), found)
+        self.assertNotIn(("pgp", "".join(groups[:10])), found)
+
     def test_operator_clusters_skip_quoting_sites(self):
         from darkcrawl.operators import operator_clusters
         idents = [(1, "btc", "w1"), (2, "btc", "w1"), (3, "pgp", "K"), (4, "pgp", "K"),
@@ -322,6 +330,10 @@ class TestAnalystWatchReports(unittest.TestCase):
         from darkcrawl.analyst import AnalystDB
         return AnalystDB(self.analyst_path)
 
+    def test_analyst_db_is_private(self):
+        self.analyst().close()
+        self.assertEqual(os.stat(self.analyst_path).st_mode & 0o777, 0o600)
+
     def test_multilingual_terms_and_fuzzy_titles(self):
         from darkcrawl.mirrors import normalize_title
         def cats(t):
@@ -332,6 +344,9 @@ class TestAnalystWatchReports(unittest.TestCase):
         self.assertEqual(normalize_title("Torrez Market — Official Mirror 2026"),
                          normalize_title("torrez market"))
         self.assertIsNone(normalize_title("Official mirror"))
+        # One generic word is shared by unrelated sites: never a copy identity.
+        self.assertIsNone(normalize_title("Market 2026"))
+        self.assertIsNone(normalize_title("Forum 2025"))
 
     def test_labels_and_metrics(self):
         from darkcrawl.analyst import evaluation_metrics, wilson

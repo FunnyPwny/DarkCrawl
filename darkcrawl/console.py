@@ -60,7 +60,9 @@ def configure(mode: str = "auto") -> None:
         enabled = bool(getattr(sys.stdout, "isatty", lambda: False)()) \
             and os.environ.get("NO_COLOR") is None
 
-    if os.environ.get("FORCE_COLOR"):
+    if mode == "auto" and os.environ.get("FORCE_COLOR"):
+        # The environment only decides in auto mode: an explicit --color never
+        # (e.g. for a log file) must not be overridden.
         enabled = True
     _ENABLED = enabled
 

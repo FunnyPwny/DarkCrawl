@@ -121,12 +121,19 @@ class TriageStore(StoreBase):
     @locked
     def host_liveness(self) -> dict:
         """site_id -> 1 if its latest fetch attempt succeeded, 0 if it failed."""
-        rows = self.conn.execute(
-            "SELECT p.site_id, a.error IS NULL FROM fetch_attempts a "
-            "JOIN pages p ON p.id = a.page_id "
-            "JOIN (SELECT p2.site_id AS sid, MAX(a2.id) AS last FROM fetch_attempts a2 "
-            "      JOIN pages p2 ON p2.id = a2.page_id GROUP BY p2.site_id) l "
-            "  ON l.sid = p.site_id AND l.last = a.id").fetchall()
+        if any(row[1] == "last_attempt_ok"
+               for row in self.conn.execute("PRAGMA table_info(wiki)")):
+            rows = self.conn.execute(
+                "SELECT id, last_attempt_ok FROM wiki WHERE last_attempt_id IS NOT NULL"
+            ).fetchall()
+        else:
+            # Deferred migration on a read-only/locked database: old, slow lookup.
+            rows = self.conn.execute(
+                "SELECT p.site_id, a.error IS NULL FROM fetch_attempts a "
+                "JOIN pages p ON p.id = a.page_id "
+                "JOIN (SELECT p2.site_id AS sid, MAX(a2.id) AS last FROM fetch_attempts a2 "
+                "      JOIN pages p2 ON p2.id = a2.page_id GROUP BY p2.site_id) l "
+                "  ON l.sid = p.site_id AND l.last = a.id").fetchall()
         return {sid: int(ok) for sid, ok in rows}
 
     @locked

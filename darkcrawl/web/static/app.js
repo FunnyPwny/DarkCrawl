@@ -386,7 +386,7 @@ function attemptsTable(rows) {
 function captchasTable(rows) {
   let h = '<table class="tbl"><thead><tr><th>When</th><th>Kind</th><th>Tier</th><th>Signals</th></tr></thead><tbody>';
   for (const c of rows) {
-    h += `<tr><td>${fmtTime(c.at)}</td><td>${esc(c.kind)}</td><td>${esc(c.tier)}</td><td>${c.signals}</td></tr>`;
+    h += `<tr><td>${fmtTime(c.at)}</td><td>${esc(c.kind)}</td><td>${esc(c.tier)}</td><td>${esc(c.signals)}</td></tr>`;
   }
   return h + "</tbody></table>";
 }

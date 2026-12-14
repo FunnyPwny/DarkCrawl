@@ -10,6 +10,7 @@ Rows reference hosts by domain (not only by internal id), so labels and
 watchlists survive a rebuilt crawl database.
 """
 import math
+import os
 import sqlite3
 import threading
 import time
@@ -54,6 +55,12 @@ class AnalystDB:
     def __init__(self, path):
         self.lock = threading.Lock()
         self.conn = sqlite3.connect(str(path), check_same_thread=False)
+        try:
+            # Labels, watchlists and alerts are investigative work: do not leave
+            # them world-readable on a shared machine (the default umask does).
+            os.chmod(path, 0o600)
+        except OSError:
+            pass  # read-only file or a filesystem without POSIX modes
         self.conn.execute("PRAGMA journal_mode=WAL")
         self.conn.execute("PRAGMA busy_timeout=5000")
         self.conn.execute("PRAGMA foreign_keys=ON")

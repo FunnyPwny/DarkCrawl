@@ -68,6 +68,48 @@ class TestDatabase(unittest.TestCase):
             "SELECT name FROM sqlite_master WHERE type='index'")}
         self.assertIn("idx_attempts_at", names)
         self.assertIn("idx_frontier_fetched", names)
+        self.assertIn("idx_pages_content_hash", names)
+
+    def test_page_state_returns_the_state_name(self):
+        pid = seed(self.db, HOST_A)
+        self.assertEqual(self.db.page_state(pid), "pending")
+        self.db.set_state(pid, "failed")
+        self.assertEqual(self.db.page_state(pid), "failed")
+        self.assertIsNone(self.db.page_state(pid + 1000))
+
+    def test_requeue_stale_uses_the_frontier_time_without_a_directory_row(self):
+        # A redirecting source page is recorded under its destination and has no
+        # directories row: --recrawl-days must still bring it back.
+        pid = seed(self.db, HOST_A)
+        self.db.set_state(pid, "done")
+        self.db.conn.execute("UPDATE frontier SET fetched_at = ? WHERE page_id = ?",
+                             (NOW - 100, pid))
+        self.db.commit()
+        self.assertEqual(self.db.requeue_stale(NOW - 10), 1)
+        self.assertEqual(self.db.page_state(pid), "pending")
+
+    def test_requeue_stale_respects_a_recent_directory_row(self):
+        pid = seed(self.db, HOST_A)
+        self.db.set_state(pid, "done")
+        self.db.record_path(self.db.page_site(pid), "http", "/", 200, NOW)
+        self.db.conn.execute("UPDATE frontier SET fetched_at = ? WHERE page_id = ?",
+                             (NOW - 100, pid))
+        self.db.commit()
+        self.assertEqual(self.db.requeue_stale(NOW - 10), 0)
+        self.assertEqual(self.db.page_state(pid), "done")
+
+    def test_latest_attempt_is_maintained_per_host(self):
+        pid = seed(self.db, HOST_A)
+        sid = self.db.page_site(pid)
+        self.db.log_attempt(None, pid, "light", 200, None, 1.0)
+        self.assertEqual(self.db.host_liveness(), {sid: 1})
+        self.db.log_attempt(None, pid, "light", None, "ConnectTimeout", 1.0)
+        self.assertEqual(self.db.host_liveness(), {sid: 0})
+        row = self.db.conn.execute(
+            "SELECT last_attempt_id, last_attempt_ok FROM wiki WHERE id = ?",
+            (sid,)).fetchone()
+        self.assertIsNotNone(row[0])
+        self.assertEqual(row[1], 0)
 
     def test_host_backoff(self):
         seed(self.db, HOST_A)
@@ -434,6 +476,8 @@ class TestDatabaseOpen(unittest.TestCase):
             db = Database(path)
             columns = {r[1] for r in db.conn.execute("PRAGMA table_info(fetch_attempts)")}
             self.assertTrue({"tor_instance", "tor_transport"} <= columns)
+            wiki_columns = {r[1] for r in db.conn.execute("PRAGMA table_info(wiki)")}
+            self.assertTrue({"last_attempt_id", "last_attempt_ok"} <= wiki_columns)
             self.assertEqual(
                 db.conn.execute("PRAGMA user_version").fetchone()[0], SCHEMA_VERSION)
             db.close()

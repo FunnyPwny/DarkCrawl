@@ -39,15 +39,15 @@ def _declare_ints(path: str, old: str, new: str, end_marker: str) -> None:
 def export_gexf(db: Database, path: str, top: int = 0, min_weight: int = 1):
     G = filter_host_graph(build_host_graph(db), top, min_weight)
     # Emit true Gephi viz:* elements in addition to the flat size/color attributes.
-    viz = G.copy()
-    for node, data in viz.nodes(data=True):
+    # The graph is local to this export, so there is no need to copy it.
+    for _node, data in G.nodes(data=True):
         data["viz"] = {
             "size": data.get("size", 8.0),
             "color": _hex_rgb(data.get("color", GREY)),
         }
-    _clean_graph(viz)
+    _clean_graph(G)
     with atomic_output(path) as tmp:
-        nx.write_gexf(viz, tmp)
+        nx.write_gexf(G, tmp)
         _declare_ints(tmp, 'type="long"', 'type="integer"', "<nodes")
     logging.info("Wrote GEXF to %s (%d nodes, %d edges)", path,
                  G.number_of_nodes(), G.number_of_edges())

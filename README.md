@@ -397,8 +397,8 @@ During the crawl the homepage's `<link rel="icon">` addresses are recorded (text
 ## Triage (categories, operators, mirrors, phishing)
 
 ```bash
-# alias --categorize; ~1 min. Data-safe while crawling, but a write-lock
-# conflict aborts the run: simply rerun it.
+# alias --categorize; a few minutes on a large database. Data-safe while crawling,
+# but a write-lock conflict aborts the run: simply rerun it.
 .venv/bin/python -m darkcrawl --triage
 ```
 
@@ -580,7 +580,8 @@ crawler/
 │       └── README.md     explorer safety model, views and JSON API
 ├── tests/                offline unit tests, by area: test_crawl, test_database,
 │                         test_captcha_parsing, test_exports, test_triage, test_cli,
-│                         test_tor, test_web, test_docs; shared fakes in helpers.py
+│                         test_tor, test_web, test_docs, test_icons, test_seed_search,
+│                         test_bench; shared fakes in helpers.py
 ├── tools/bench.py       automated benchmark matrix
 ├── outputs/              exported graphs / CSVs
 ├── urls.sqlite           the database
@@ -617,7 +618,7 @@ tests start a real server on an ephemeral loopback port against a temporary DB.
 See [TESTS.md](TESTS.md) for the per-module test map and conventions.
 `tests/test_docs.py` keeps the flag table, category list, API list and test names
 in this documentation in sync with the code. Lint/type-check configs live in
-`pyproject.toml`: run `ruff check darkcrawl tests` and `mypy darkcrawl tools` (the
+`pyproject.toml`: run `ruff check darkcrawl tools tests` and `mypy darkcrawl tools` (the
 project baseline is 0 known errors; `mypy .` also checks the tests and is not the
 baseline). `E501` (line length) is deliberately not enforced — no formatter runs
 here and most long lines are unsplittable literals.

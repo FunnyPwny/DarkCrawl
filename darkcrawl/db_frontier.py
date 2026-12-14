@@ -4,7 +4,7 @@ import sqlite3
 import time
 
 from .codes import State
-from .db_schema import FRONTIER_UPSERT, SCHEME_NAMES, STATE_CODES, StoreBase, locked
+from .db_schema import FRONTIER_UPSERT, SCHEME_NAMES, STATE_CODES, STATE_NAMES, StoreBase, locked
 
 CAP_SKIP_REASON = "max-per-host"  # frontier.last_error marker (see reopen_cap_skipped)
 
@@ -207,9 +207,10 @@ class FrontierStore(StoreBase):
 
     @locked
     def page_state(self, page_id: int) -> str | None:
+        """State name of a page ('pending', 'done', …), or None when it has no row."""
         row = self.conn.execute("SELECT state FROM frontier WHERE page_id = ?",
                                 (page_id,)).fetchone()
-        return row[0] if row else None
+        return STATE_NAMES.get(row[0]) if row else None
 
     @locked
     def set_state(self, page_id: int, state: str):
@@ -283,7 +284,23 @@ class FrontierStore(StoreBase):
             """,
             (STATE_CODES[State.PENDING], STATE_CODES[State.DONE], cutoff),
         )
-        return cur.rowcount
+        total = cur.rowcount
+        # A finished page can have no directories row: a redirecting page is
+        # recorded under its destination, so it would never be recrawled and a
+        # changed redirect would be missed. Fall back to the frontier's own time.
+        cur = self.conn.execute(
+            """
+            UPDATE frontier SET state = ?, retries = 0, browser_tried = 0, last_error = NULL
+            WHERE state = ? AND fetched_at IS NOT NULL AND fetched_at < ?
+              AND NOT EXISTS (
+                SELECT 1 FROM pages p
+                JOIN directories d ON d.site_id = p.site_id
+                                  AND d.scheme = p.scheme AND d.path = p.path
+                WHERE p.id = frontier.page_id)
+            """,
+            (STATE_CODES[State.PENDING], STATE_CODES[State.DONE], cutoff),
+        )
+        return total + cur.rowcount
 
     def _clear_last_crawled(self, where: str, params: tuple):
         """A requeued page must not be re-marked done by the recrawl window.
@@ -507,7 +524,7 @@ class FrontierStore(StoreBase):
         params = (run_id, page_id, time.time(), source, status, error, duration,
                   tor_instance, tor_transport)
         try:
-            self.conn.execute(
+            cur = self.conn.execute(
                 "INSERT INTO fetch_attempts (run_id, page_id, at, source, status, error, "
                 "duration, tor_instance, tor_transport) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 params,
@@ -517,11 +534,25 @@ class FrontierStore(StoreBase):
             # a locked or full disk must surface, not be retried narrower.
             if "no column" not in str(e).lower():
                 raise
-            self.conn.execute(
+            cur = self.conn.execute(
                 "INSERT INTO fetch_attempts (run_id, page_id, at, source, status, error, "
                 "duration) VALUES (?, ?, ?, ?, ?, ?, ?)",
                 params[:7],
             )
+        self._remember_attempt(page_id, cur.lastrowid, error)
+
+    def _remember_attempt(self, page_id: int, attempt_id, error: str | None):
+        """Keep the latest attempt per host on wiki (see ensure_wiki_attempt_columns)."""
+        try:
+            self.conn.execute(
+                "UPDATE wiki SET last_attempt_id = ?, last_attempt_ok = ? "
+                "WHERE id = (SELECT site_id FROM pages WHERE id = ?)",
+                (attempt_id, 1 if error is None else 0, page_id))
+        except sqlite3.OperationalError as e:
+            # A read-only/locked database may have deferred the migration: the
+            # attempt itself is stored, the derived column is just not there yet.
+            if "no column" not in str(e).lower():
+                raise
 
     @locked
     def stats(self) -> dict:

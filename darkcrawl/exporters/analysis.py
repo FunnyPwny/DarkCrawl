@@ -14,6 +14,10 @@ from .tables import _cell
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from ..db import Database
 
+# Column order of the CSV node table (also written when the graph is empty).
+CSV_FIELDS = ("domain", "title", "pagerank", "in_degree", "out_degree", "in_links",
+              "coreness", "is_bridge", "pages", "community", "category", "lang")
+
 
 def export_analysis(db: Database, path: str, top_n: int = 50) -> None:
     """Graph analysis of the host graph, written as JSON or (``*.csv``) a node table.
@@ -51,13 +55,10 @@ def export_analysis(db: Database, path: str, top_n: int = 50) -> None:
     if path.lower().endswith(".csv"):
         with atomic_output(path) as tmp:
             with open(tmp, "w", newline="", encoding="utf-8") as fh:
-                writer = None
+                writer = csv.DictWriter(fh, fieldnames=CSV_FIELDS)
+                writer.writeheader()  # an empty graph still gets a usable header
                 for i in order:
-                    r = row(i)
-                    if writer is None:
-                        writer = csv.DictWriter(fh, fieldnames=list(r))
-                        writer.writeheader()
-                    writer.writerow({k: _cell(v) for k, v in r.items()})
+                    writer.writerow({k: _cell(v) for k, v in row(i).items()})
         logging.info("Wrote analysis node table to %s (%d hosts, %s)",
                      path, n, m["backend"])
         return

@@ -87,7 +87,10 @@ def _check_engine_url(url: str, domain: str, what: str, needs_q: bool = True) ->
 
 def load_engines(path) -> list[Engine]:
     """Load and validate the engine list (see search_engines.example.toml)."""
-    import tomllib
+    try:
+        import tomllib
+    except ModuleNotFoundError:  # Python 3.10
+        raise ValueError("search-engine files need Python 3.11 or newer (tomllib)") from None
     with open(path, "rb") as fh:
         data = tomllib.load(fh)
     engines = []
@@ -138,7 +141,11 @@ def load_state(path: Path) -> dict:
 def save_state(path: Path, state: dict) -> None:
     del state["log"][:-1000]  # truncate in place: run_seeder appends to the same list
     tmp = Path(str(path) + f".{os.getpid()}.tmp")
-    tmp.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
+    # The audit log records the queries sent: investigative interest, like a
+    # bridge line. Keep it private even on a shared workstation.
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(json.dumps(state, ensure_ascii=False))
     tmp.replace(path)
 
 

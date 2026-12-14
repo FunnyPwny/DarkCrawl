@@ -89,7 +89,7 @@ def _host_section(d: dict, full: bool, alerts: list) -> str:
     ]
     if cat.get("secondary"):
         summary.append(("Secondary category", _label(cat["secondary"])))
-    if cat.get("terms"):
+    if cat.get("terms") and not csam:
         summary.append(("Evidence (matched terms)", ", ".join(cat["terms"])))
     for f in d.get("flags", []):
         if f["flag"] in ("copy_of", "mirror_of", "mirror_budget"):

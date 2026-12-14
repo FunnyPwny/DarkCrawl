@@ -30,7 +30,7 @@ from .browser import (
 from .captcha import context_of, detect_captcha, detect_captcha_dom, is_readable
 from .codes import Onion, State, Tag
 from .console import progress
-from .db import SCHEME_CODES, STATE_CODES, Database
+from .db import SCHEME_CODES, Database
 from .fetch import (
     LightResult,
     control_port_for,
@@ -1222,12 +1222,13 @@ class Crawl:
             return
         if status is not None and status >= 400:
             # Same verdict as the light tier: an error page is not content, and
-            # its links must not be queued as if the fetch had succeeded.
+            # its links must not be queued as if the fetch had succeeded. The
+            # host answered, so it is not backed off (the light tier does not
+            # either); only a real connection failure blames the host.
             reason = f"HTTP {status}"
             self.db.record_fetch(fid, "browser", status, reason, time.time())
             self.db.log_attempt(self.run_id, fid, "browser", status, reason, out["duration"],
                                 tor_instance=tor_instance, tor_transport=tor_transport)
-            self._fail_host(host)
             self._mark_failed(item, "skipped", reason)
             return
         self.db.record_fetch(fid, "browser", status, None, time.time())
@@ -1249,7 +1250,7 @@ class Crawl:
                             deep_skip=self.budget["sites"])
         # store_page can still reject the page (off-onion redirect, over-long path)
         # and mark it failed: only a stored page counts as fetched.
-        if self.db.page_state(fid) != STATE_CODES[State.FAILED]:
+        if self.db.page_state(fid) != State.FAILED:
             self.fetched_per_host[host] += 1
             self.stats["ok"] += 1
         if queued:

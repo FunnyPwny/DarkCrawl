@@ -48,7 +48,12 @@ EMAIL_RE = re.compile(r"(?<![\w.+-])([A-Za-z0-9._%+-]{1,64})@([A-Za-z0-9-]+(?:\.
 TELEGRAM_RE = re.compile(r"(?:t\.me|telegram\.me|telegram\.dog)/(?:s/)?@?([A-Za-z0-9_]{5,32})"
                          r"|tg://resolve\?domain=([A-Za-z0-9_]{5,32})", re.I)
 PGP_BLOCK_RE = re.compile(r"-----BEGIN PGP PUBLIC KEY BLOCK-----(.*?)-----END PGP PUBLIC KEY BLOCK-----", re.S)
-PGP_FPR_RE = re.compile(r"fingerprint[^0-9A-Fa-f]{0,40}((?:[0-9A-Fa-f]{4}\s*){10})(?![0-9A-Fa-f])", re.I)
+PGP_FPR_RE = re.compile(
+    # v5/v6 fingerprints are 64 hex characters (16 groups), v4 ones 40 (10
+    # groups). Try 16 first: with only 10, the trailing lookahead would stop at
+    # the space before the 11th group and store a fabricated short fingerprint.
+    r"fingerprint[^0-9A-Fa-f]{0,40}"
+    r"((?:[0-9A-Fa-f]{4}\s*){16}|(?:[0-9A-Fa-f]{4}\s*){10})(?![0-9A-Fa-f])", re.I)
 TAG_RE = re.compile(r"<[^>]+>")
 
 XMPP_HINT_RE = re.compile(r"(?:jabber|xmpp|jid|omemo|otr)\W{0,20}$", re.I)

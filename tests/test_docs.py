@@ -76,6 +76,28 @@ class TestDocumentedValues(unittest.TestCase):
         for name in ("README.md", "TRIAGE.md", "SECURITY_ANALYSIS.md"):
             self.assertIn(seconds, read(name), f"{name} does not state the real timeout")
 
+    def test_version_has_one_source(self):
+        import darkcrawl
+        self.assertIn(f'version = "{darkcrawl.__version__}"', read("pyproject.toml"),
+                      "pyproject.toml and darkcrawl.__version__ disagree")
+
+    def test_config_example_lists_every_tunable(self):
+        try:
+            import tomllib
+        except ModuleNotFoundError:
+            self.skipTest("tomllib needs Python 3.11+")
+        example = tomllib.loads(read("config.example.toml"))
+        self.assertEqual(sorted(set(config.TUNABLES) - set(example)), [],
+                         "tunables missing from config.example.toml")
+        self.assertEqual(sorted(set(example) - set(config.TUNABLES)), [],
+                         "config.example.toml lists unknown tunables")
+
+    def test_every_test_module_is_mapped(self):
+        modules = {path.stem for path in (ROOT / "tests").glob("test_*.py")}
+        tests_doc = read("TESTS.md")
+        self.assertEqual(sorted(m for m in modules if m not in tests_doc), [],
+                         "test modules missing from TESTS.md")
+
 
 class TestDocumentedRoutes(unittest.TestCase):
     def test_every_server_route_is_documented(self):

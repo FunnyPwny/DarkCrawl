@@ -54,13 +54,21 @@ class IconStore(StoreBase):
         """
         sql = ("SELECT i.site_id, w.domain, i.candidates FROM host_icons i "
                "JOIN wiki w ON w.id = i.site_id "
-               "LEFT JOIN host_categories c ON c.site_id = i.site_id "
-               "JOIN (SELECT p.site_id AS sid, MAX(a.id) AS last FROM fetch_attempts a "
-               "      JOIN pages p ON p.id = a.page_id GROUP BY p.site_id) l ON l.sid = i.site_id "
-               "JOIN fetch_attempts la ON la.id = l.last AND la.error IS NULL "
-               "WHERE i.status IN ('pending', 'excluded') AND COALESCE(c.category, '') != ? "
-               + ("AND c.category IS NOT NULL " if cleared_only else "")
-               + "ORDER BY w.id")
+               "LEFT JOIN host_categories c ON c.site_id = i.site_id ")
+        if any(row[1] == "last_attempt_ok"
+               for row in self.conn.execute("PRAGMA table_info(wiki)")):
+            sql += "WHERE w.last_attempt_ok = 1 "
+        else:
+            # An older database whose migration was deferred (read-only/locked):
+            # keep the previous, slower lookup instead of failing.
+            sql += ("JOIN (SELECT p.site_id AS sid, MAX(a.id) AS last FROM fetch_attempts a "
+                    "      JOIN pages p ON p.id = a.page_id GROUP BY p.site_id) l "
+                    "  ON l.sid = i.site_id "
+                    "JOIN fetch_attempts la ON la.id = l.last AND la.error IS NULL "
+                    "WHERE 1 ")
+        sql += "AND i.status IN ('pending', 'excluded') AND COALESCE(c.category, '') != ? "
+        sql += ("AND c.category IS NOT NULL " if cleared_only else "")
+        sql += "ORDER BY w.id"
         params: list = [FLAGGED]
         if limit:
             sql += " LIMIT ?"

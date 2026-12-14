@@ -48,9 +48,9 @@ class GraphStore(StoreBase):
         )
         # priority = inbound links. Only pages that gained links are touched, and only
         # by the number of new links (a re-seen link changes nothing).
-        for dst_page_id, n in new_links.items():
-            self.conn.execute(
-                "UPDATE frontier SET priority = priority + ? WHERE page_id = ?", (n, dst_page_id))
+        self.conn.executemany(
+            "UPDATE frontier SET priority = priority + ? WHERE page_id = ?",
+            [(n, dst_page_id) for dst_page_id, n in new_links.items()])
 
     @locked
     def host_edges(self):
@@ -121,11 +121,15 @@ class GraphStore(StoreBase):
         """domain -> primary language: homepage lang preferred, else most frequent."""
         rows = self.conn.execute(
             """
-            SELECT w.domain, p.lang, COUNT(*) AS n,
-                   SUM(CASE WHEN p.path = '/' THEN 1 ELSE 0 END) AS is_root
-            FROM pages p JOIN wiki w ON w.id = p.site_id
-            WHERE p.lang IS NOT NULL AND p.lang != ''
-            GROUP BY w.domain, p.lang
+            SELECT w.domain, pl.lang, pl.n, pl.is_root
+            FROM (
+                SELECT site_id, lang, COUNT(*) AS n,
+                       SUM(CASE WHEN path = '/' THEN 1 ELSE 0 END) AS is_root
+                FROM pages
+                WHERE lang IS NOT NULL AND lang != ''
+                GROUP BY site_id, lang
+            ) pl
+            JOIN wiki w ON w.id = pl.site_id
             """
         ).fetchall()
         # Older rows hold raw lang="" values ("en-US", "en_us", "us"...): merge them
@@ -149,10 +153,14 @@ class GraphStore(StoreBase):
         return self.conn.execute(
             """
             SELECT w.domain, w.title, w.first_discovered, w.last_seen,
-                   (SELECT COUNT(*) FROM pages p WHERE p.site_id = w.id),
-                   COALESCE((SELECT MAX(f.depth) FROM frontier f
-                             JOIN pages p ON p.id = f.page_id WHERE p.site_id = w.id), 0)
+                   COALESCE(pc.n, 0), COALESCE(md.depth, 0)
             FROM wiki w
+            LEFT JOIN (SELECT site_id, COUNT(*) AS n FROM pages GROUP BY site_id) pc
+                   ON pc.site_id = w.id
+            LEFT JOIN (SELECT p.site_id, MAX(f.depth) AS depth
+                       FROM frontier f JOIN pages p ON p.id = f.page_id
+                       GROUP BY p.site_id) md
+                   ON md.site_id = w.id
             """
         ).fetchall()
 

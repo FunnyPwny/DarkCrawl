@@ -15,7 +15,8 @@ crawl (crawler.py) ──► urls.sqlite ──► host graph ──► communit
                                                     └──► web explorer
 ```
 
-Run the triage with `python -m darkcrawl --triage` (about a minute). It is
+Run the triage with `python -m darkcrawl --triage` (a few minutes on a
+multi-million-link database). It is
 data-safe while a crawl runs — each run replaces its tables in one transaction —
 but it does not retry write-lock conflicts, so on a busy database it can abort
 with "database is locked"; rerun it.

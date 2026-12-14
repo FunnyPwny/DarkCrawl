@@ -8,6 +8,7 @@ from .codes import State
 
 STATE_CODES = {State.PENDING: 0, State.DONE: 1, State.FAILED: 2, State.SKIPPED: 3,
                State.RUNNING: 4, State.CAPTCHA: 5}
+STATE_NAMES = {code: name for name, code in STATE_CODES.items()}
 SCHEME_CODES = {"http": 0, "https": 1}
 SCHEME_NAMES = {v: k for k, v in SCHEME_CODES.items()}
 
@@ -21,7 +22,11 @@ CREATE TABLE IF NOT EXISTS wiki (
     last_fetched_at REAL,
     failures INTEGER NOT NULL DEFAULT 0,
     next_retry_at REAL,
-    done_count INTEGER NOT NULL DEFAULT 0
+    done_count INTEGER NOT NULL DEFAULT 0,
+    -- Latest fetch attempt of any of its pages, maintained by log_attempt():
+    -- lets the icon queue and host liveness skip regrouping fetch_attempts.
+    last_attempt_id INTEGER,
+    last_attempt_ok INTEGER
 );
 CREATE TABLE IF NOT EXISTS pages (
     id INTEGER PRIMARY KEY,
@@ -208,6 +213,12 @@ CREATE INDEX IF NOT EXISTS idx_attempts_at ON fetch_attempts(at);
 -- The icon queue asks for the latest attempt per site: this makes it cheap.
 CREATE INDEX IF NOT EXISTS idx_attempts_page ON fetch_attempts(page_id, id);
 CREATE INDEX IF NOT EXISTS idx_frontier_fetched ON frontier(fetched_at);
+-- Clone/mirror detection groups pages by content hash: without this it scans
+-- every page (16M on the investigation database) and sorts them. The extra
+-- columns make the hash/bytes/site grouping index-only.
+CREATE INDEX IF NOT EXISTS idx_pages_content_hash
+    ON pages(content_hash, site_id, content_bytes)
+    WHERE content_hash IS NOT NULL;
 -- A cheap "something changed" counter for the explorer graph. pages and wiki
 -- are updated in place (content hash, language, title), which MAX(id) cannot see.
 CREATE TABLE IF NOT EXISTS change_counter (
@@ -277,12 +288,38 @@ def ensure_attempt_columns(conn: sqlite3.Connection) -> None:
             conn.execute(f"ALTER TABLE fetch_attempts ADD COLUMN {name} TEXT")
 
 
+def ensure_wiki_attempt_columns(conn: sqlite3.Connection) -> None:
+    """Add the latest-attempt columns to ``wiki`` and backfill them.
+
+    ``icon_queue`` and ``host_liveness`` used to regroup the whole
+    ``fetch_attempts`` table (1.2M rows on the investigation database) on every
+    call; keeping the last attempt per host makes both O(hosts).
+    """
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(wiki)")}
+    added = False
+    for name in ("last_attempt_id", "last_attempt_ok"):
+        if name not in columns:
+            conn.execute(f"ALTER TABLE wiki ADD COLUMN {name} INTEGER")
+            added = True
+    if not added:
+        return
+    conn.execute(
+        "UPDATE wiki SET last_attempt_id = ("
+        "  SELECT MAX(a.id) FROM pages p JOIN fetch_attempts a ON a.page_id = p.id"
+        "  WHERE p.site_id = wiki.id)")
+    conn.execute(
+        "UPDATE wiki SET last_attempt_ok = ("
+        "  SELECT a.error IS NULL FROM fetch_attempts a WHERE a.id = wiki.last_attempt_id)"
+        " WHERE last_attempt_id IS NOT NULL")
+
+
 # Ordered migrations for databases created by an older SCHEMA. ``SCHEMA`` uses
 # CREATE ... IF NOT EXISTS, so new columns never appear by re-running it:
 # ``PRAGMA user_version`` records how far a database has been migrated.
 # Append (next version, callable(conn)) here whenever a column changes.
 MIGRATIONS = (
     (1, ensure_attempt_columns),
+    (2, ensure_wiki_attempt_columns),
 )
 SCHEMA_VERSION = MIGRATIONS[-1][0]
 

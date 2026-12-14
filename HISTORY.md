@@ -175,7 +175,7 @@ fetched and stored images of newly flagged hosts are dropped.
   correctly; and `--strategy wiki` works in the shared selector.
 - **Docs and tests**: 348 offline tests; `ruff` and `mypy` clean.
 
-## 2026-12-11 (later) — benchmarking and direct Tor instances (v3.3.3)
+## 2026-12-14 — benchmarking, direct Tor instances, query performance and hardening (v3.3.3)
 
 - **Benchmarking**: `tools/bench.py` runs the full matrix (workers, prefetch,
   Tor instances/circuit caps, browser tier, inline icons, endurance) on fresh
@@ -195,5 +195,35 @@ fetched and stored images of newly flagged hosts are dropped.
   the final page URL; setup errors always shut down the executor and icon
   thread; an oversized PGP packet or a missing wallet table no longer aborts a
   crawl.
-- **Docs and tests**: 360 offline tests across 12 modules; `ruff` and
-  `mypy` (package + tools) clean.
+- **Database performance**: a partial covering index on
+  `pages(content_hash, site_id, content_bytes)` removes the full 16M-page scan
+  from clone/mirror detection; `site_stats()` and `host_langs()` are
+  pre-aggregated (measured on the investigation database: both used to exceed
+  60 s, now 23 s and 33 s); `wiki.last_attempt_id/last_attempt_ok` are kept by
+  `log_attempt()` (in-place migration) so the icon queue and triage liveness
+  read one row per host instead of regrouping 1.2M attempts (the icon queue
+  took 1.7 s every 30 s during a crawl); frontier priority updates are batched.
+- **Crawl correctness**: a browser-rendered HTTP 4xx no longer backs off the
+  host (same verdict as the light tier); `requeue_stale()` falls back to
+  `frontier.fetched_at` for finished pages without a `directories` row (redirect
+  sources are recorded under their destination, so they were never recrawled);
+  `page_state()` returns the state name it documents.
+- **Analysis**: 64-hex (v5/v6) PGP fingerprints written in text are no longer
+  truncated to a fabricated 40-hex id; a single generic title word ("market")
+  is no longer a copy identity, which produced 0.9-confidence phishing flags
+  between unrelated hosts.
+- **Privacy and explorer**: `analyst.sqlite`, the seed-search state and
+  compaction backups are mode 0600; CSAM-matched terms are withheld like the
+  excerpt; the explorer sends `frame-ancestors 'none'` and `X-Frame-Options`;
+  a failed search-index build removes its temp file; empty analysis CSVs keep
+  their header; the GEXF export no longer copies the whole graph.
+- **Smaller fixes**: an explicit `--color` mode wins over `FORCE_COLOR`; watch
+  alert timestamps are UTC; `--search-seeds` gives a clear message instead of a
+  traceback on Python 3.10; the networkx floor is 3.4 (the code uses the `edges`
+  keyword).
+- **Docs, CI and tests**: a CI workflow (tests, ruff, mypy); README/DATABASE/
+  TRIAGE/TESTS drift fixed (`PRAGMA optimize`, triage duration, index and
+  column tables, test module list); `test_docs.py` now guards version
+  consistency, `config.example.toml` against `config.TUNABLES` and the test
+  module map. 372 offline tests across 12 modules; `ruff` and `mypy`
+  (package + tools) clean.

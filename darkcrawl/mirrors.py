@@ -124,6 +124,10 @@ def normalize_title(title: str | None) -> str | None:
     key = " ".join(core)
     if len(key) < 5 or key in GENERIC_TITLES:
         return None
+    if len(core) < 2:
+        # One word ("market", "forum", "shop") is shared by unrelated sites; the
+        # phishing flag it would trigger is worse than the missed copy.
+        return None
     return key
 
 

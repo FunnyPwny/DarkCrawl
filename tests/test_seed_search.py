@@ -87,6 +87,10 @@ class TestSeeder(unittest.TestCase):
             "JOIN pages p ON p.id = f.page_id JOIN wiki w ON w.id = p.site_id "
             "WHERE w.domain = ? AND p.path = ?", (host, path)).fetchone()
 
+    def test_state_file_is_private(self):
+        save_state(self.state, {"pos": {}, "log": [], "cooldown": {}})
+        self.assertEqual(self.state.stat().st_mode & 0o777, 0o600)
+
     def test_letters_seed_new_hosts_parented_to_engine_home(self):
         pages = {ENG.query_url("a"): results(f"http://{HOST_A}/x", f"http://{HOST_B}/"),
                  ENG.result_page_url("a", 2): results(f"http://{HOST_A}/x")}  # all known -> stop

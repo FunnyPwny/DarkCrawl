@@ -716,6 +716,8 @@ class TestWebServer(unittest.TestCase):
             self.assertIn(lib, appjs)  # listed in GRAPH_LIBS for lazy loading
         csp = resp.getheader("Content-Security-Policy")
         self.assertIn("style-src 'self'", csp)
+        self.assertIn("frame-ancestors 'none'", csp)
+        self.assertEqual(resp.getheader("X-Frame-Options"), "DENY")
         # the 3d-force-graph bundle injects two <style> blocks: their hashes must be allowed
         self.assertIn("0/4q5IwejFb2zgHlQwwtwmGHS8ZbXE1kmz/TkRFlZ7M=", csp)
         self.assertIn("4lIjf9U5mi7aONUVTDDP7JzyfXOtFyueHQaAl/MDJ5U=", csp)
@@ -765,10 +767,13 @@ class TestCsamExcerptWithheld(unittest.TestCase):
             db.set_host_text(sid_flagged, "flagged excerpt", NOW, True)
             db.conn.execute(
                 "INSERT INTO host_categories (site_id, category, score, method, secondary, terms, updated_at) "
-                "VALUES (?, 'csam_suspected', 0.9, 'text', NULL, '[]', ?)", (sid_flagged, NOW))
+                "VALUES (?, 'csam_suspected', 0.9, 'text', NULL, ?, ?)",
+                (sid_flagged, '["csam wording"]', NOW))
             db.commit()
             self.assertEqual(store.host_detail(db, HOSTS[0])["excerpt"]["text"], "legit excerpt")
             detail = store.host_detail(db, HOSTS[2])
             self.assertEqual(detail["category"]["key"], "csam_suspected")
             self.assertIsNone(detail["excerpt"])
+            # Matched CSAM terms are withheld like the excerpt itself.
+            self.assertEqual(detail["category"]["terms"], [])
             db.close()
