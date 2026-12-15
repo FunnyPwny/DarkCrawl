@@ -21,8 +21,9 @@ COMMAND_RE = re.compile(r"([A-Z][A-Za-z0-9_]*)\.(test_[a-z0-9_]+)")
 LINK_RE = re.compile(r"\]\(([^)]+)\)")
 ROUTE_RE = re.compile(r'"(/[a-z0-9/_-]*)"')
 
-DOCS = ("README.md", "DATABASE.md", "TRIAGE.md", "SECURITY_ANALYSIS.md",
-        "darkcrawl/web/README.md", "HISTORY.md", "TESTS.md")
+DOCS = ("README.md", "docs/DATABASE.md", "docs/TRIAGE.md", "docs/SECURITY_ANALYSIS.md",
+        "darkcrawl/web/README.md", "HISTORY.md", "docs/TESTS.md", "docs/CONFIG.md",
+        "docs/TOR.md", "docs/CRAWLING.md", "docs/BENCHMARK.md")
 
 
 def read(name):
@@ -60,26 +61,31 @@ def documented_flags(text):
 
 class TestDocumentedValues(unittest.TestCase):
     def test_categories_are_listed(self):
-        triage = read("TRIAGE.md")
+        triage = read("docs/TRIAGE.md")
         missing = [key for key in CATEGORIES if f"`{key}`" not in triage]
-        self.assertEqual(missing, [], "categories missing from TRIAGE.md")
+        self.assertEqual(missing, [], "categories missing from docs/TRIAGE.md")
         # README names them in prose, not as identifiers, so check the newest one.
         self.assertIn("gambling", read("README.md").lower())
 
     def test_category_methods_are_listed(self):
-        database = read("DATABASE.md")
+        database = read("docs/DATABASE.md")
         for method in ("rules", "redirect", "clone", "neighbours", "manual", "none"):
-            self.assertIn(f"`{method}`", database, f"method {method!r} missing from DATABASE.md")
+            self.assertIn(f"`{method}`", database, f"method {method!r} missing from docs/DATABASE.md")
 
     def test_connect_timeout_matches_config(self):
         seconds = f"{config.LIGHT_CONNECT_TIMEOUT} s"
-        for name in ("README.md", "TRIAGE.md", "SECURITY_ANALYSIS.md"):
+        for name in ("docs/CRAWLING.md", "docs/TRIAGE.md", "docs/SECURITY_ANALYSIS.md"):
             self.assertIn(seconds, read(name), f"{name} does not state the real timeout")
 
     def test_version_has_one_source(self):
         import darkcrawl
         self.assertIn(f'version = "{darkcrawl.__version__}"', read("pyproject.toml"),
                       "pyproject.toml and darkcrawl.__version__ disagree")
+
+    def test_config_doc_lists_every_tunable(self):
+        config_doc = read("docs/CONFIG.md")
+        missing = sorted(name for name in config.TUNABLES if f"`{name}`" not in config_doc)
+        self.assertEqual(missing, [], "tunables missing from docs/CONFIG.md")
 
     def test_config_example_lists_every_tunable(self):
         import tomllib
@@ -91,9 +97,9 @@ class TestDocumentedValues(unittest.TestCase):
 
     def test_every_test_module_is_mapped(self):
         modules = {path.stem for path in (ROOT / "tests").glob("test_*.py")}
-        tests_doc = read("TESTS.md")
+        tests_doc = read("docs/TESTS.md")
         self.assertEqual(sorted(m for m in modules if m not in tests_doc), [],
-                         "test modules missing from TESTS.md")
+                         "test modules missing from docs/TESTS.md")
 
 
 class TestDocumentedRoutes(unittest.TestCase):
@@ -111,7 +117,7 @@ class TestDocumentedRoutes(unittest.TestCase):
 
 class TestDocumentedTests(unittest.TestCase):
     def test_named_tests_still_exist(self):
-        security = read("SECURITY_ANALYSIS.md")
+        security = read("docs/SECURITY_ANALYSIS.md")
         sources = {path: path.read_text(encoding="utf-8")
                    for path in (ROOT / "tests").glob("test_*.py")}
         missing = []
@@ -119,10 +125,10 @@ class TestDocumentedTests(unittest.TestCase):
             if not any(f"def {method}" in text and f"class {cls}" in text
                        for text in sources.values()):
                 missing.append(f"{cls}.{method}")
-        self.assertEqual(missing, [], "SECURITY_ANALYSIS.md names tests that do not exist")
+        self.assertEqual(missing, [], "docs/SECURITY_ANALYSIS.md names tests that do not exist")
 
     def test_named_test_files_exist(self):
-        for name in re.findall(r"tests/(test_[a-z0-9_]+)\.py", read("SECURITY_ANALYSIS.md")):
+        for name in re.findall(r"tests/(test_[a-z0-9_]+)\.py", read("docs/SECURITY_ANALYSIS.md")):
             self.assertTrue((ROOT / "tests" / f"{name}.py").exists(), name)
 
 

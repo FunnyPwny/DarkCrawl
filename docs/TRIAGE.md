@@ -27,14 +27,14 @@ with "database is locked"; rerun it.
 
 | Signal | Table / column | Filled by |
 |---|---|---|
-| Title of the homepage | `wiki.title` | [`store_page`](darkcrawl/crawler.py) |
-| Homepage visible text, first 2,000 chars | `host_text.excerpt` | `store_page` → [`visible_text`](darkcrawl/parsing.py) → [`set_host_text`](darkcrawl/db_triage.py) |
-| Wallets, PGP keys, contacts published | `identifiers` | `store_page` → [`extract_identifiers`](darkcrawl/operators.py) |
+| Title of the homepage | `wiki.title` | [`store_page`](../darkcrawl/crawler.py) |
+| Homepage visible text, first 2,000 chars | `host_text.excerpt` | `store_page` → [`visible_text`](../darkcrawl/parsing.py) → [`set_host_text`](../darkcrawl/db_triage.py) |
+| Wallets, PGP keys, contacts published | `identifiers` | `store_page` → [`extract_identifiers`](../darkcrawl/operators.py) |
 | Pages, depth, fetch state, HTTP status | `pages`, `frontier`, `directories` | crawl loop |
 | Content fingerprint (no body), language | `pages.content_hash`, `content_bytes`, `lang` | `store_page` |
-| Links with **provenance** and anchor text | `links.kind`, `links.anchor` | [`parse_page_links`](darkcrawl/parsing.py), DOM extraction, redirects |
-| CAPTCHA detections | `captchas` | [`detect_captcha`](darkcrawl/captcha.py) |
-| Triage results | `host_categories`, `host_clusters`, `host_flags` | [`categorize`](darkcrawl/categorize.py) |
+| Links with **provenance** and anchor text | `links.kind`, `links.anchor` | [`parse_page_links`](../darkcrawl/parsing.py), DOM extraction, redirects |
+| CAPTCHA detections | `captchas` | [`detect_captcha`](../darkcrawl/captcha.py) |
+| Triage results | `host_categories`, `host_clusters`, `host_flags` | [`categorize`](../darkcrawl/categorize.py) |
 
 `links.kind`: `href` (static anchor), `text` (bare onion address in HTML/script),
 `dom` (live DOM), `frame` (iframe), `redirect` (§5). Full page bodies are never
@@ -43,7 +43,7 @@ stored; the excerpt is the only page text kept.
 **Languages** are stored raw: the crawler keeps the `<html lang=…>` declaration
 as the site wrote it (cleaned, capped at 64 characters) and never discards it at
 collection time. Normalisation happens on read, for analysis
-([`normalize_lang`](darkcrawl/parsing.py)): case and `_`/`-` unified, region and
+([`normalize_lang`](../darkcrawl/parsing.py)): case and `_`/`-` unified, region and
 script dropped (`en-US`, `en_us`, `EN-en`, `en-GB` → `en`; `zh-Hant-TW`, `cmn` →
 `zh`), common mistakes mapped (`us` → `en`, `jp` → `ja`), placeholders dropped
 (`${lang}`, `eq-PZ`). Two-letter codes must be a known ISO 639-1 code.
@@ -58,22 +58,22 @@ values are normalised when read, so existing data merges without a recrawl.
 
 ## 2. The host graph
 
-Built by [`build_host_graph`](darkcrawl/exporters/graph.py) (exports) and
-[`web.graph.Snapshot`](darkcrawl/web/graph.py) (explorer; same rules, compact
+Built by [`build_host_graph`](../darkcrawl/exporters/graph.py) (exports) and
+[`web.graph.Snapshot`](../darkcrawl/web/graph.py) (explorer; same rules, compact
 arrays):
 
 - **Node** = one `.onion` host. **Edge** A → B = some page of A links to a page of
   B (any kind, redirects included); **weight** = number of distinct page links.
   Links inside a host are ignored.
-- **Size** ([`node_size`](darkcrawl/exporters/common.py)):
+- **Size** ([`node_size`](../darkcrawl/exporters/common.py)):
   `8 + 4·ln(1 + pages + weighted degree)`.
-- **Health colour** ([`node_color`](darkcrawl/exporters/common.py)): green = pages
+- **Health colour** ([`node_color`](../darkcrawl/exporters/common.py)): green = pages
   fetched OK, red = failures dominate, amber = reachable but serving CAPTCHAs,
   grey = not fetched yet.
 - Export node attributes: `community`, `community_name`, `subcommunity`,
   `subcommunity_name`, `category`, `operator`, `mirror_family`, `phishing_of`,
-  `lang`, `clone_group`, … ([`_assign_triage`](darkcrawl/exporters/graph.py)).
-- [`filter_host_graph`](darkcrawl/exporters/graph.py): `--graph-top N`,
+  `lang`, `clone_group`, … ([`_assign_triage`](../darkcrawl/exporters/graph.py)).
+- [`filter_host_graph`](../darkcrawl/exporters/graph.py): `--graph-top N`,
   `--graph-min-weight W` for desktop tools.
 
 ---
@@ -83,7 +83,7 @@ arrays):
 **Question answered:** which hosts form densely interlinked groups (ecosystems,
 link-list networks, mirror farms)?
 
-[`compute_communities`](darkcrawl/exporters/graph.py), Louvain modularity
+[`compute_communities`](../darkcrawl/exporters/graph.py), Louvain modularity
 optimisation (igraph `community_multilevel`, C implementation):
 
 | Step | Detail |
@@ -94,7 +94,7 @@ optimisation (igraph `community_multilevel`, C implementation):
 | Ids | Relabelled by size: **community 0 is always the largest**. |
 | Singletons | Isolated hosts get `-1` ("unclustered"). |
 
-**Sub-communities** ([`compute_subcommunities`](darkcrawl/exporters/graph.py)).
+**Sub-communities** ([`compute_subcommunities`](../darkcrawl/exporters/graph.py)).
 Louvain has a resolution limit: link directories tie much of the dark web
 together, so the top communities hold thousands of hosts (on this data the
 largest has ~12,000). Every community of ≥ 1,000 hosts gets a second Louvain pass
@@ -102,7 +102,7 @@ on its own internal links, giving sub-communities `C.S` (e.g. `0.3`) with the
 same rules. In the explorer a big community opens as its sub-communities first
 ("show its largest hosts directly" skips that level).
 
-**Names** ([`group_name`](darkcrawl/categorize.py)). Each community and
+**Names** ([`group_name`](../darkcrawl/categorize.py)). Each community and
 sub-community is named after the categories that characterise it, ranked by
 **lift** = share in the group ÷ share over all hosts, among categories holding ≥
 10% of the group's categorised hosts (top two, most frequent first). Without lift
@@ -117,14 +117,14 @@ are stable for the same data but can change as the graph grows.
 
 ## 4. Categories
 
-[`darkcrawl/categorize.py`](darkcrawl/categorize.py): local keyword rules,
+[`darkcrawl/categorize.py`](../darkcrawl/categorize.py): local keyword rules,
 explainable, no machine learning.
 
 ### 4.1 Evidence and weights
 
-Each host is scored against [`TERMS`](darkcrawl/categorize.py) (regex stems:
+Each host is scored against [`TERMS`](../darkcrawl/categorize.py) (regex stems:
 English, Russian, Spanish, German, Portuguese, Italian, Chinese, some French;
-Chinese terms are matched without a word boundary since it has no spaces) — [weights](darkcrawl/categorize.py):
+Chinese terms are matched without a word boundary since it has no spaces) — [weights](../darkcrawl/categorize.py):
 
 | Source | Weight | Cap | Why |
 |---|---|---|---|
@@ -168,7 +168,7 @@ hosts +4.5 → market 13.5 of 13.5 → **market, confidence 100%, rules**.
 `csam_suspected`, `market`, `drugs`, `fraud`, `hacking`, `weapons`, `documents`,
 `crypto`, `scam`, `gambling`, `adult`, `forum`, `links`, `search`, `services`,
 `files`, `news`, `redirect`, `unknown` — labels and colours in
-[`CATEGORIES`](darkcrawl/categorize.py).
+[`CATEGORIES`](../darkcrawl/categorize.py).
 
 ---
 
@@ -178,26 +178,26 @@ A host whose homepage only sends you elsewhere: HTTP 3xx, `<meta http-equiv=
 "refresh" content="0; url=…">` or JavaScript `location = …`.
 
 - **Recorded at crawl time** as `links.kind = redirect`: an HTTP / in-browser
-  redirect to another host ([`store_page`](darkcrawl/crawler.py)), or one
-  declared in the page ([`meta_refresh_url`](darkcrawl/parsing.py),
-  [`JS_REDIRECT_RE`](darkcrawl/parsing.py)). A `refresh` without URL is a
+  redirect to another host ([`store_page`](../darkcrawl/crawler.py)), or one
+  declared in the page ([`meta_refresh_url`](../darkcrawl/parsing.py),
+  [`JS_REDIRECT_RE`](../darkcrawl/parsing.py)). A `refresh` without URL is a
   reload, not a redirect.
-- **Categorised** ([code](darkcrawl/categorize.py)) as `redirect` when its
+- **Categorised** ([code](../darkcrawl/categorize.py)) as `redirect` when its
   root redirects to another host **and** its own excerpt is < 300 characters;
   `secondary` = destination's category ("redirector → marketplace").
 - **History:** hosts whose root answered 3xx and that never served a 2xx
-  ([`contentless_redirect_roots`](darkcrawl/db_core.py)) are redirectors with an
+  ([`contentless_redirect_roots`](../darkcrawl/db_core.py)) are redirectors with an
   unknown target (confidence 0.6).
 
 ---
 
 ## 6. Mirror families (identical and near-identical sites)
 
-[`mirror_families`](darkcrawl/mirrors.py) joins hosts that
+[`mirror_families`](../darkcrawl/mirrors.py) joins hosts that
 
 - serve a **byte-identical** page (same SHA-256, pages ≥ 512 bytes;
-  [`clone_clusters`](darkcrawl/db_graph.py)), or
-- have a **near-identical homepage**: 64-bit [`simhash`](darkcrawl/mirrors.py)
+  [`clone_clusters`](../darkcrawl/db_graph.py)), or
+- have a **near-identical homepage**: 64-bit [`simhash`](../darkcrawl/mirrors.py)
   over 3-word shingles of the excerpt (≥ 20 words), at most 3 differing bits.
   Candidates are found with 4 bands of 16 bits (two hashes within 3 bits always
   share a band); buckets of > 300 hosts are boilerplate and skipped.
@@ -212,7 +212,7 @@ judging how widely an identifier is shared (§7).
 
 **Question answered:** which sites are run by the same people?
 
-**Extraction** ([`extract_identifiers`](darkcrawl/operators.py)), on every
+**Extraction** ([`extract_identifiers`](../darkcrawl/operators.py)), on every
 page indexed, from its visible text *and* markup (`href="mailto:…"`, `t.me/…`):
 
 | Kind | Validation |
@@ -220,23 +220,23 @@ page indexed, from its visible text *and* markup (`href="mailto:…"`, `t.me/…
 | Bitcoin | legacy base58check (version 0/5), bech32 / bech32m checksum |
 | Monero | standard / sub-address / integrated length and alphabet |
 | Ethereum, Tron | `0x` + 40 hex; Tron base58check (version 0x41) |
-| PGP | **real fingerprint** computed from armored public-key blocks (v4 SHA-1, v5/v6 SHA-256; [`pgp_fingerprints`](darkcrawl/operators.py), checked against `gpg`), plus fingerprints written after "fingerprint" |
+| PGP | **real fingerprint** computed from armored public-key blocks (v4 SHA-1, v5/v6 SHA-256; [`pgp_fingerprints`](../darkcrawl/operators.py), checked against `gpg`), plus fingerprints written after "fingerprint" |
 | e-mail, XMPP | XMPP when the server is a known Jabber host or the address follows "jabber/xmpp/jid" |
 | Telegram, Session | `t.me/…`, `tg://resolve`, 66-hex Session IDs |
 
 Checksums matter: unchecked, random 34-character strings would create fake links.
 A page with more than 50 identifiers is a directory and contributes none.
 
-**Clustering** ([`operator_clusters`](darkcrawl/operators.py)): hosts sharing
+**Clustering** ([`operator_clusters`](../darkcrawl/operators.py)): hosts sharing
 any identifier are joined (union-find). Two guards against misattribution:
 
 - hosts that **quote other sites' identifiers** — link lists, forums, search
-  engines, news, file archives ([`QUOTING_CATEGORIES`](darkcrawl/operators.py)) —
+  engines, news, file archives ([`QUOTING_CATEGORIES`](../darkcrawl/operators.py)) —
   are shown but never join clusters;
 - an identifier shared by more than 25 independent entities (mirror families
   count once) is a tutorial example or a famous donation address and is ignored.
 
-Signal strength, strongest first ([`STRENGTH`](darkcrawl/operators.py)): PGP
+Signal strength, strongest first ([`STRENGTH`](../darkcrawl/operators.py)): PGP
 key > Monero ≈ Bitcoin > Ethereum ≈ Tron ≈ Session > XMPP ≈ Telegram > e-mail.
 
 Identifiers fill in as pages are crawled (they were introduced after most of the
@@ -247,7 +247,7 @@ sites publishing it, with a plain-language verdict on whether it links
 independent operators (single host / only mirrors of one site / only quoted by
 link lists and the like / too widely shared / links N independent sites).
 
-**Successor sites** ([`successions`](darkcrawl/web/data.py)): when an identifier
+**Successor sites** ([`successions`](../darkcrawl/web/data.py)): when an identifier
 stops being seen on one site and first appears on another at least a day later,
 the new site is reported as a possible successor (old → new, with the gap). Link
 lists and other quoting categories are ignored and a mirror family counts as one
@@ -259,12 +259,12 @@ that was simply not revisited can look "stopped". Treat it as a lead.
 
 ## 8. Phishing copies
 
-[`phishing_flags`](darkcrawl/mirrors.py) compares hosts carrying the same
+[`phishing_flags`](../darkcrawl/mirrors.py) compares hosts carrying the same
 title as a **well-linked reference**. Titles are compared fuzzily: case,
 punctuation, emoji, word order, numbers/years and decoration words ("official",
 "mirror", "verified", "v3", "link"…) are ignored, so "Torrez Market — Official
 Mirror 2026" matches "torrez market" (≥ 10 distinct hosts linking to it). Generic
-and error titles are ignored ([`normalize_title`](darkcrawl/mirrors.py):
+and error titles are ignored ([`normalize_title`](../darkcrawl/mirrors.py):
 "Index of /", "Home", "502 Bad Gateway", "Privacy error"…), as are titles shared by
 more than 60 hosts (templates, farms). Phishing kits copy everything except the
 money and the keys, so operator evidence decides first:
@@ -289,10 +289,10 @@ Operators view, on the host page (both directions) and as red rings in the graph
 
 | Signal | Rule | Code |
 |---|---|---|
-| **CAPTCHA** | Strong markers or ≥ 2 weak hints; a page readable anyway (≥ 500 visible chars, ≥ 3 onion links) is indexed and the detection only logged. | [`detect_captcha`](darkcrawl/captcha.py), [`is_readable`](darkcrawl/captcha.py) |
-| **Language** | Homepage language, else the most frequent; normalised (§1). | [`host_langs`](darkcrawl/db_graph.py) |
-| **Health** | Done vs failed pages; failing hosts back off exponentially. | [`site_health`](darkcrawl/db_frontier.py) |
-| **Hubs / bridges** | Weighted PageRank, k-core, articulation points. | [`export_analysis`](darkcrawl/exporters/analysis.py) |
+| **CAPTCHA** | Strong markers or ≥ 2 weak hints; a page readable anyway (≥ 500 visible chars, ≥ 3 onion links) is indexed and the detection only logged. | [`detect_captcha`](../darkcrawl/captcha.py), [`is_readable`](../darkcrawl/captcha.py) |
+| **Language** | Homepage language, else the most frequent; normalised (§1). | [`host_langs`](../darkcrawl/db_graph.py) |
+| **Health** | Done vs failed pages; failing hosts back off exponentially. | [`site_health`](../darkcrawl/db_frontier.py) |
+| **Hubs / bridges** | Weighted PageRank, k-core, articulation points. | [`export_analysis`](../darkcrawl/exporters/analysis.py) |
 
 ---
 
@@ -306,17 +306,17 @@ What the crawler fetches next matters as much as how it classifies.
   after every fetch (> 1 s per page), which made page selection, not Tor, the bottleneck.
 - **Homepages first**: every host's `/` is fetched before any deeper page: it
   carries the title, excerpt, identifiers and redirects the triage needs.
-- **Mirror-family budget** ([code](darkcrawl/categorize.py),
-  [`apply_mirror_budget`](darkcrawl/db_triage.py)): in each mirror family (§6) one
+- **Mirror-family budget** ([code](../darkcrawl/categorize.py),
+  [`apply_mirror_budget`](../darkcrawl/db_triage.py)): in each mirror family (§6) one
   member — most pages done, then most linked — is crawled in depth; the others
   only get their homepage. Their queued deep pages become `skipped` with
   `last_error = 'mirror budget'`, and are re-opened if a later triage no longer
   budgets the host. Links to them are still recorded.
 - **Homepage refresh** (`--refresh-roots [N]`,
-  [`refresh_roots`](darkcrawl/db_triage.py)): requeue the `/` of hosts crawled
+  [`refresh_roots`](../darkcrawl/db_triage.py)): requeue the `/` of hosts crawled
   before excerpts / identifiers / redirect links existed, most linked first.
 - **Watched hosts** are re-fetched every `--watch-recheck` hours (default 3),
-  backoff lifted ([`requeue_watched_roots`](darkcrawl/db_triage.py)).
+  backoff lifted ([`requeue_watched_roots`](../darkcrawl/db_triage.py)).
 - **False "down" hosts** (measured 2026-11-30): one network error used to mark a
   page failed and its host red. Re-fetching a sample with a patient timeout found
   77% of `ConnectTimeout` hosts up (most connecting in < 25 s), 37% of
@@ -345,7 +345,7 @@ The explorer's **Evaluate** view shows a random host's evidence (title,
 excerpt, inbound anchors, paths) with the prediction **hidden**, so it cannot
 bias the answer; you pick its real category (or "can't tell"). Hosts predicted
 as suspected CSAM are never shown. Labels go to `analyst.sqlite`.
-[`evaluation_metrics`](darkcrawl/analyst.py) then reports overall
+[`evaluation_metrics`](../darkcrawl/analyst.py) then reports overall
 accuracy, coverage, precision per predicted category and recall per true
 category, each with a 95% Wilson interval, and the most common confusions. About
 200 labels give usable intervals; label at random rather than picking hosts.
@@ -361,7 +361,7 @@ category, each with a 95% Wilson interval, and the most common confusions. About
   timeline.
 - **Watchlists** (`analyst.sqlite`, edited from the explorer or `--watch
   KIND:VALUE`): `host`, `identifier`, `keyword`, `operator`.
-- **Alerts** ([`generate_alerts`](darkcrawl/watch.py)), created by each triage
+- **Alerts** ([`generate_alerts`](../darkcrawl/watch.py)), created by each triage
   run, de-duplicated:
 
 | Watch | Alerts when |
@@ -378,7 +378,7 @@ systemd timer); `--alerts` prints open alerts; the explorer shows a badge.
 
 ## 13. Case reports and wallet enrichment
 
-- **Case report** ([`build_report`](darkcrawl/report.py)): a self-contained
+- **Case report** ([`build_report`](../darkcrawl/report.py)): a self-contained
   HTML file (print it to PDF) for a host or its whole operator cluster — triage
   verdicts with their evidence, identifiers, operator, mirrors, phishing
   relations, redirects, links, pages with content hashes, fetch history, CAPTCHA
@@ -386,7 +386,7 @@ systemd timer); `--alerts` prints open alerts; the explorer shows a badge.
   The excerpt of a CSAM-flagged host is never included.
   `--report ONION [--report-scope operator] -o FILE`, or the buttons on the host
   page / Operators view.
-- **Wallet enrichment** ([`enrich_wallets`](darkcrawl/wallets.py)):
+- **Wallet enrichment** ([`enrich_wallets`](../darkcrawl/wallets.py)):
   `--enrich-wallets 127.0.0.1:50001` asks a **local** Electrum server (electrs,
   Fulcrum on your own Bitcoin node) for each Bitcoin address's balance,
   transaction count and first / last block (`wallet_info`), shown next to the

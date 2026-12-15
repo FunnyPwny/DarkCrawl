@@ -179,7 +179,7 @@ def build_report(db, domain: str, scope: str = "host", analyst=None, db_path=Non
             f'{_e(platform.node())} from <span class="mono">{_e(os.path.abspath(db_path or ""))}</span> '
             f"(read-only). {len(hosts)} host(s).</p>",
             '<p class="meta">Automated triage: categories, operator links and phishing flags are '
-            "computed from keyword rules, shared identifiers and link structure (see TRIAGE.md in "
+            "computed from keyword rules, shared identifiers and link structure (see docs/TRIAGE.md in "
             "the tool). Verify before relying on them. Times are UTC.</p>"]
     for i, d in enumerate(hosts):
         body.append(_host_section(d, full=(i == 0 or scope == "operator"), alerts=by_host(d["domain"])))

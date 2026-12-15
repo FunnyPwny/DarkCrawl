@@ -419,7 +419,7 @@ def _host_detail(db, domain):
         (sid,)) or [None])[0]
     if row and row[0] == "csam_suspected":
         # Never served by the explorer. The excerpt stays in the database only so a
-        # false positive can be re-checked from the CLI (SECURITY_ANALYSIS.md §2).
+        # false positive can be re-checked from the CLI (docs/SECURITY_ANALYSIS.md §2).
         excerpt = None
     if row:
         cat, score, method, secondary, terms, updated = row
@@ -429,7 +429,7 @@ def _host_detail(db, domain):
             parsed_terms = []
         if cat == "csam_suspected":
             # The matched terms are CSAM wording from the host: withhold them too,
-            # like the excerpt (SECURITY_ANALYSIS.md §2).
+            # like the excerpt (docs/SECURITY_ANALYSIS.md §2).
             parsed_terms = []
         category = {"key": cat, "label": CATEGORIES.get(cat, (cat,))[0], "score": score,
                     "method": method, "secondary": secondary,

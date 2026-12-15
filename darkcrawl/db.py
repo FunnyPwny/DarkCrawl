@@ -1,6 +1,6 @@
 """SQLite storage: the Database class composed from its store mixins.
 
-See DATABASE.md for the schema reference, state machine and maintenance SQL.
+See docs/DATABASE.md for the schema reference, state machine and maintenance SQL.
 db_schema: schema and codes · db_core: connection and sites · db_frontier: crawl queue · db_triage: triage results · db_graph: link graph and exports.
 """
 from .db_core import CoreStore

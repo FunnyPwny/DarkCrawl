@@ -36,7 +36,7 @@ to triage, exports and a local explorer.
   SQLite database of about 10 GB. About 4.5 million pages are still pending (last
   measured on 4 December).
 - **Code:** a package of about 46 modules and 360 offline tests, with a security
-  analysis (`SECURITY_ANALYSIS.md`). `ruff` and `mypy` are clean.
+  analysis (`docs/SECURITY_ANALYSIS.md`). `ruff` and `mypy` are clean.
 - **Tor:** the system daemon, or managed bridge instances started by the crawler
   (`tor_manager.py`) from `tor_bridges.toml`; `--tor-check` reports which
   transports actually bootstrap.
@@ -45,9 +45,13 @@ to triage, exports and a local explorer.
   with a write path only for analyst labels (including manual tags). Bridge lines
   stay in a 0600, git-ignored file and are never logged, stored or served; the
   browser sandbox masks `/etc/tor`.
-- **Documentation:** `README.md` (usage), `DATABASE.md` (schema), `TRIAGE.md` (how
-  categories are decided), `SECURITY_ANALYSIS.md` (threats and mitigations),
-  `darkcrawl/web/README.md` (explorer), `TESTS.md` (test map), and this file (provenance).
+- **Documentation:** `README.md` (usage), `docs/CONFIG.md` (every tunable),
+  `docs/TOR.md` (daemon, bridges, diagnostics), `docs/CRAWLING.md` (selection,
+  retries, what is recorded, browser sandbox), `docs/DATABASE.md` (schema),
+  `docs/TRIAGE.md` (how categories are decided), `docs/SECURITY_ANALYSIS.md`
+  (threats and mitigations), `darkcrawl/web/README.md` (explorer),
+  `docs/BENCHMARK.md` (performance matrix), `docs/TESTS.md` (test map), and this
+  file (provenance).
 
 ## 2026-12-01 — icons inline in the crawl
 
@@ -60,11 +64,11 @@ fetched and stored images of newly flagged hosts are dropped.
 
 ## 2026-12-04 — documentation pass
 
-- Re-synced `README.md`, `DATABASE.md`, `TRIAGE.md`, `SECURITY_ANALYSIS.md` and
+- Re-synced `README.md`, `docs/DATABASE.md`, `docs/TRIAGE.md`, `docs/SECURITY_ANALYSIS.md` and
   `darkcrawl/web/README.md` with the code: the 125 s connect timeout, the inline icon
   drainer, the `gambling` category, manual tags, the current API routes, the
   `redirect`/`manual` category methods, and defaults versus the `config.toml` overrides.
-- Restored the CAPTCHA refusal wording in `SECURITY_ANALYSIS.md` §A7 (detection only:
+- Restored the CAPTCHA refusal wording in `docs/SECURITY_ANALYSIS.md` §A7 (detection only:
   never solves, never fills or submits a form, never creates or reuses an account).
 - Added `LICENSE` (MIT) and `tests/test_docs.py`, which fails the suite when a
   documented flag, category, method, API route, test name or relative link drifts.
@@ -142,8 +146,8 @@ fetched and stored images of newly flagged hosts are dropped.
   discards what a site declares. Older rows hold normalised values that cannot
   be un-normalised (raw HTML is never kept), so `--refresh-langs` requeues those
   homepages to recover the original declaration on the next fetch.
-- **Docs and tests**: `DATABASE.md`, `SECURITY_ANALYSIS.md`, `README.md`,
-  `TESTS.md` and this file updated. 326 offline tests; `ruff` and `mypy` clean.
+- **Docs and tests**: `docs/DATABASE.md`, `docs/SECURITY_ANALYSIS.md`, `README.md`,
+  `docs/TESTS.md` and this file updated. 326 offline tests; `ruff` and `mypy` clean.
 
 ## 2026-12-11 — packaging, language fidelity, more hardening (v3.3.2)
 
@@ -228,5 +232,5 @@ fetched and stored images of newly flagged hosts are dropped.
   TRIAGE/TESTS drift fixed (`PRAGMA optimize`, triage duration, index and
   column tables, test module list); `test_docs.py` now guards version
   consistency, `config.example.toml` against `config.TUNABLES` and the test
-  module map. 372 offline tests across 12 modules; `ruff` and `mypy`
+  module map. 373 offline tests across 12 modules; `ruff` and `mypy`
   (package + tools) clean.

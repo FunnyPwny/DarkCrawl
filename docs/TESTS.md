@@ -20,7 +20,7 @@ Useful variants:
 .venv/bin/mypy darkcrawl tools                               # baseline: 0 known errors
 ```
 
-Current suite size: **372 tests** across 12 test modules (`tests/test_*.py`), plus shared fixtures in `tests/helpers.py`.
+Current suite size: **373 tests** across 12 test modules (`tests/test_*.py`), plus shared fixtures in `tests/helpers.py`.
 
 ## Conventions and safety
 
@@ -38,7 +38,7 @@ Current suite size: **372 tests** across 12 test modules (`tests/test_*.py`), pl
 | `tests/test_cli.py` | 22 | `--config` loading/validation, progress/console output safety, CLI flags, retry windows, read-only stats/export paths. |
 | `tests/test_crawl.py` | 43 | Crawl loop behavior: escalation, retries/backoff, Tor-down handling, CAPTCHA handling, browser thread isolation, sandbox args, frontier/link recording. |
 | `tests/test_database.py` | 45 | SQLite schema/queries, frontier fairness/cooldown/backoff, retry windows, metadata/history, compaction, title history/cleanup, CAPTCHA contexts. |
-| `tests/test_docs.py` | 14 | Documentation drift guard: CLI/web flags, categories/methods/timeouts, API routes, named tests, relative links, HISTORY doc list. |
+| `tests/test_docs.py` | 15 | Documentation drift guard: CLI/web flags, categories/methods/timeouts, API routes, named tests, relative links, HISTORY doc list. |
 | `tests/test_exports.py` | 16 | GEXF/GraphML/JSON/CSV/timeline/HTML exports, filtered graphs, community attributes, dynamic graph spells, file safety. |
 | `tests/test_icons.py` | 46 | Icon candidate parsing, byte/signature/size acceptance, identicons, fetch/storage rules, CSAM/triage gating, lock/stop behavior. |
 | `tests/test_seed_search.py` | 22 | Search-engine seeding, pagination/caps, resume state, cooldowns, engine-file validation, excerpt-skip rules. |
